@@ -1,6 +1,6 @@
 ---
 title: v1
-slogan: {{description_quoted}}
-githubUrl: https://github.com/{{owner}}/{{repository}}
+slogan: "Monitor scheduled tasks"
+githubUrl: https://github.com/spatie/laravel-schedule-monitor-rust
 branch: main
 ---

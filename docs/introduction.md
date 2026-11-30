@@ -3,11 +3,6 @@ title: Introduction
 weight: 1
 ---
 
-{{description}}
+Monitor scheduled tasks using persisted native scheduler events. The package records start, success, failure, skip and runtime data. It verifies completion deadlines and can deliver Oh Dear pings separately from task execution.
 
-```rust
-# use {{crate_import}}::greet;
-assert_eq!(greet("Spatie"), "Hello, Spatie!");
-```
-
-Continue with [installation](installation-and-setup.md) and [usage](usage.md).
+Start with [installation](installation-and-setup.md), then follow the executable [usage example](usage.md). Read [monitoring](monitoring.md) before enabling network delivery.

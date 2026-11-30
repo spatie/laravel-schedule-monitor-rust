@@ -3,17 +3,15 @@ title: Installation
 weight: 3
 ---
 
-Requires Rust 1.89 or newer. Install Rust using [rustup](https://rustup.rs/).
-
-Once the crate is published, add it to your application:
-
-```sh
-cargo add {{crate_name}}
-```
-
-Before publication, use a local path dependency:
+Requires Rust 1.99 or newer and the real `laravel-rust =0.1.0`. This private crate cannot be published to a registry.
 
 ```toml
 [dependencies]
-{{crate_name}} = { path = "../{{repository}}" }
+spatie-schedule-monitor = { path = "../laravel-schedule-monitor-rust", default-features = false, features = ["database-mysql"] }
 ```
+
+Enable `database-mysql`, `database-postgres`, or `database-sqlite` to match the application. SQLite is enabled by default for local testing. The package uses the framework's default database connection, query builder, schema API, transaction context and application clock.
+
+Run `migrate()` within the application context as part of a database migration. Install the monitor's listeners and commands, then run `schedule-monitor:sync`. Configure the host to invoke the native `schedule:run` command. This package does not start its own scheduler or worker.
+
+Use a shared lock-capable cache and `without_overlapping()` when multiple runners can execute the same task. An in-memory cache only coordinates one process. Ensure the host allows long-running scheduler invocations; a 45-minute grace period does not extend a host's process timeout.

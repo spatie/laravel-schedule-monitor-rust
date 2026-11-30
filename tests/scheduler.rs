@@ -1,0 +1,748 @@
+//! The real framework scheduler, console, clock, events and file-backed database.
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::Duration;
+
+use laravel::Application;
+use laravel::config::{Env, database::ConnectionConfig};
+use laravel::console::clap;
+use laravel::container::Inject;
+use laravel::testing::MakesConsoleRequests;
+use laravel::time::Timestamp;
+use spatie_schedule_monitor::{
+    Health, MonitoredTask, OhDear, RegistrationError, ScheduleMonitor, migrate,
+};
+
+#[derive(Clone, Debug, Default)]
+struct Fails(Arc<AtomicBool>);
+
+#[derive(clap::Parser)]
+#[command(name = "monitor:probe")]
+struct Probe;
+
+#[laravel::console::command]
+impl Probe {
+    async fn handle(self, fails: Inject<Fails>) -> u8 {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        if fails.0.load(Ordering::SeqCst) { 7 } else { 0 }
+    }
+}
+
+fn at(app: &Application, timestamp: &str) {
+    app.travel_to(timestamp.parse::<Timestamp>().unwrap());
+}
+
+fn application(path: &std::path::Path, monitor: ScheduleMonitor, fails: Fails) -> Application {
+    with_schedule(path, monitor, fails, |schedule, registration| {
+        for check in registration.cron_checks() {
+            registration
+                .register(&check.name, schedule.command("monitor:probe"))
+                .unwrap()
+                .without_overlapping();
+        }
+        schedule
+            .call(|| async {})
+            .name("unmonitored")
+            .every_minute();
+    })
+}
+
+fn with_schedule(
+    path: &std::path::Path,
+    monitor: ScheduleMonitor,
+    fails: Fails,
+    define: impl FnOnce(&mut laravel::schedule::Schedule, &ScheduleMonitor) + 'static,
+) -> Application {
+    let mut connection = ConnectionConfig::new(format!("sqlite://{}?mode=rwc", path.display()));
+    connection.max_connections = 1;
+    let registration = monitor.clone();
+    monitor
+        .install(
+            Application::configure()
+                .for_testing(env!("CARGO_MANIFEST_DIR"))
+                .replace_env(Env::default())
+                .with_config(move |config, _| {
+                    config.database.default = "monitor".into();
+                    config.database.add_connection("monitor", connection);
+                })
+                .with_services(move |services| {
+                    services.instance(fails);
+                })
+                .with_commands(|commands, _| {
+                    commands.add::<Probe>();
+                })
+                .with_schedule(move |schedule, _| {
+                    define(schedule, &registration);
+                }),
+        )
+        .create()
+}
+
+async fn initialize(app: &Application, timestamp: &str) {
+    at(app, timestamp);
+    app.scope(async || migrate().await).await.unwrap();
+    app.command("schedule-monitor:sync")
+        .await
+        .assert_successful();
+}
+
+fn monitor(name: &str, cron: &str, grace: u32) -> ScheduleMonitor {
+    ScheduleMonitor::new([MonitoredTask::new(name, cron).unwrap().grace_minutes(grace)]).unwrap()
+}
+
+#[tokio::test]
+async fn real_commands_persist_success_failure_runtime_and_recovery_across_applications() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("monitor.sqlite");
+    let monitor = monitor("probe", "*/10 * * * *", 5);
+    let fails = Fails::default();
+    let app = application(&path, monitor.clone(), fails.clone());
+    initialize(&app, "2026-11-30T12:00:00Z").await;
+    app.command("schedule:run").await.assert_successful();
+    app.scope(async || {
+        let logs = monitor.logs("probe").await.unwrap();
+        assert_eq!(
+            logs.iter().map(|log| log.kind.as_str()).collect::<Vec<_>>(),
+            ["starting", "finished"]
+        );
+        assert_eq!(logs[1].exit_code, Some(0));
+        assert!(logs[1].runtime_ms.unwrap() >= 15);
+        assert!(monitor.logs("unmonitored").await.unwrap().is_empty());
+    })
+    .await;
+
+    fails.0.store(true, Ordering::SeqCst);
+    at(&app, "2026-11-30T12:10:00Z");
+    app.command("schedule:run").await.assert_exit_code(1);
+    app.command("schedule-monitor:verify")
+        .await
+        .assert_exit_code(1);
+    let listing = app.command("schedule-monitor:list").await;
+    listing.assert_successful();
+    let listing: serde_json::Value = serde_json::from_str(listing.output()).unwrap();
+    assert_eq!(listing[0]["health"], "failed");
+    app.scope(async || {
+        let logs = monitor.logs("probe").await.unwrap();
+        assert_eq!(
+            logs.iter().map(|log| log.kind.as_str()).collect::<Vec<_>>(),
+            ["starting", "finished", "starting", "failed"]
+        );
+        assert_eq!(logs[3].exit_code, Some(7));
+        assert!(logs[3].failure_message.is_some());
+        assert!(logs[3].runtime_ms.unwrap() >= 15);
+    })
+    .await;
+
+    let reopened = application(&path, monitor.clone(), Fails::default());
+    at(&reopened, "2026-11-30T12:10:00Z");
+    reopened
+        .scope(async || {
+            assert_eq!(
+                monitor.tasks().await.unwrap()[0].last_result.as_deref(),
+                Some("failed")
+            );
+            assert_eq!(monitor.logs("probe").await.unwrap().len(), 4);
+        })
+        .await;
+    // Same frozen timestamp: terminal event ordering, not timestamp comparison, determines recovery.
+    reopened.command("schedule:run").await.assert_successful();
+    reopened
+        .command("schedule-monitor:verify")
+        .await
+        .assert_successful();
+}
+
+#[tokio::test]
+async fn weekly_crawl_has_a_strict_45_minute_deadline() {
+    let directory = tempfile::tempdir().unwrap();
+    let monitor = monitor("search-crawl", "0 2 * * 1", 45);
+    let app = application(
+        &directory.path().join("monitor.sqlite"),
+        monitor.clone(),
+        Fails::default(),
+    );
+    initialize(&app, "2026-11-30T01:59:00Z").await;
+    app.scope(async || {
+        let status = monitor
+            .statuses("2026-11-30T02:45:00Z".parse().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(status[0].health, Health::Healthy);
+        assert_eq!(
+            status[0].next_due_at,
+            "2026-11-30T02:00:00Z"
+                .parse::<Timestamp>()
+                .unwrap()
+                .as_millisecond()
+        );
+        assert_eq!(
+            monitor
+                .statuses("2026-11-30T02:45:00.001Z".parse().unwrap())
+                .await
+                .unwrap()[0]
+                .health,
+            Health::Late
+        );
+    })
+    .await;
+    at(&app, "2026-11-30T02:00:47Z");
+    app.command("schedule:run").await.assert_successful();
+    app.scope(async || {
+        assert_eq!(
+            monitor
+                .statuses("2026-12-07T02:45:00Z".parse().unwrap())
+                .await
+                .unwrap()[0]
+                .health,
+            Health::Healthy
+        );
+        assert_eq!(
+            monitor
+                .statuses("2026-12-07T02:45:00.001Z".parse().unwrap())
+                .await
+                .unwrap()[0]
+                .health,
+            Health::Late
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn ten_minute_tasks_stay_late_after_a_missed_deadline_instead_of_resetting_each_period() {
+    let directory = tempfile::tempdir().unwrap();
+    let monitor = monitor("publish", "*/10 * * * *", 5);
+    let app = application(
+        &directory.path().join("monitor.sqlite"),
+        monitor.clone(),
+        Fails::default(),
+    );
+    initialize(&app, "2026-11-30T12:00:33Z").await;
+    app.scope(async || {
+        for (time, expected) in [
+            ("12:05:00", Health::Healthy),
+            ("12:05:01", Health::Late),
+            ("12:10:00", Health::Late),
+        ] {
+            let now = format!("2026-11-30T{time}Z").parse().unwrap();
+            assert_eq!(
+                monitor.statuses(now).await.unwrap()[0].health,
+                expected,
+                "{time}"
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn scheduler_uses_utc_even_across_brussels_dst_and_ignores_not_due_minutes() {
+    assert!(matches!(
+        MonitoredTask::new("crawl", "0 2 * * 1")
+            .unwrap()
+            .timezone("Europe/Brussels"),
+        Err(RegistrationError::UnsupportedTimezone(_))
+    ));
+    let directory = tempfile::tempdir().unwrap();
+    let monitor = monitor("crawl", "0 2 * * 1", 45);
+    let app = application(
+        &directory.path().join("monitor.sqlite"),
+        monitor.clone(),
+        Fails::default(),
+    );
+    // Monday before DST ends: 02:00 Brussels is 00:00 UTC, not due for a 02:00 UTC task.
+    initialize(&app, "2026-10-19T02:00:00+02:00").await;
+    app.command("schedule:run").await.assert_successful();
+    app.scope(async || assert!(monitor.logs("crawl").await.unwrap().is_empty()))
+        .await;
+    at(&app, "2026-10-19T04:00:00+02:00");
+    app.command("schedule:run").await.assert_successful();
+    // After DST, 03:00 Brussels is 02:00 UTC.
+    at(&app, "2026-10-26T03:00:00+01:00");
+    app.command("schedule:run").await.assert_successful();
+    app.scope(async || assert_eq!(monitor.logs("crawl").await.unwrap().len(), 4))
+        .await;
+}
+
+#[tokio::test]
+async fn syncing_preserves_history_supports_keep_old_and_prunes_strictly_older_logs() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("monitor.sqlite");
+    let monitor = monitor("probe", "0 * * * *", 5);
+    let app = application(&path, monitor.clone(), Fails::default());
+    initialize(&app, "2026-10-31T12:00:00Z").await;
+    app.command("schedule:run").await.assert_successful();
+    at(&app, "2026-11-30T12:00:00Z");
+    app.command("schedule-monitor:sync")
+        .await
+        .assert_successful();
+    app.scope(async || {
+        assert_eq!(monitor.prune(30).await.unwrap(), 0);
+        assert!(monitor.tasks().await.unwrap()[0].last_finished_at.is_some());
+    })
+    .await;
+    at(&app, "2026-11-30T12:00:00.001Z");
+    app.command("schedule-monitor:prune --days 30")
+        .await
+        .assert_successful()
+        .assert_output_contains("2");
+    app.scope(async || {
+        assert!(monitor.logs("probe").await.unwrap().is_empty());
+        assert!(monitor.tasks().await.unwrap()[0].last_finished_at.is_some());
+    })
+    .await;
+    let empty = ScheduleMonitor::new([]).unwrap();
+    app.scope(async || {
+        empty.sync(true).await.unwrap();
+        assert_eq!(empty.tasks().await.unwrap().len(), 1);
+        empty.sync(false).await.unwrap();
+        assert!(empty.tasks().await.unwrap().is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn absent_sync_fails_verification_instead_of_reporting_an_empty_healthy_schedule() {
+    let directory = tempfile::tempdir().unwrap();
+    let monitor = monitor("probe", "* * * * *", 5);
+    let app = application(
+        &directory.path().join("monitor.sqlite"),
+        monitor,
+        Fails::default(),
+    );
+    app.scope(async || migrate().await).await.unwrap();
+    app.command("schedule-monitor:verify")
+        .await
+        .assert_exit_code(1);
+}
+
+#[test]
+fn registration_rejects_duplicates_invalid_cron_and_redacts_monitor_credentials() {
+    assert!(MonitoredTask::new("", "* * * * *").is_err());
+    assert!(MonitoredTask::new("bad", "61 * * * *").is_err());
+    assert!(MonitoredTask::new("seconds", "* * * * * *").is_err());
+    assert!(
+        ScheduleMonitor::new([
+            MonitoredTask::new("same", "* * * * *").unwrap(),
+            MonitoredTask::new("same", "0 * * * *").unwrap()
+        ])
+        .is_err()
+    );
+    let client = OhDear::new("https://example.test/api", "secret-test-token").unwrap();
+    assert!(!format!("{client:?}").contains("secret-test-token"));
+    assert!(!format!("{client:?}").contains("example.test"));
+}
+
+#[tokio::test]
+async fn native_skips_and_constraint_and_hook_failures_are_persisted_without_false_successes() {
+    let directory = tempfile::tempdir().unwrap();
+    let monitor = ScheduleMonitor::new([
+        MonitoredTask::new("skip", "0 * * * *").unwrap(),
+        MonitoredTask::new("constraint", "0 * * * *").unwrap(),
+        MonitoredTask::new("hook", "0 * * * *").unwrap(),
+    ])
+    .unwrap();
+    let app = with_schedule(
+        &directory.path().join("monitor.sqlite"),
+        monitor.clone(),
+        Fails::default(),
+        |schedule, registry| {
+            registry
+                .register("skip", schedule.command("monitor:probe"))
+                .unwrap()
+                .when(|| async { false });
+            registry
+                .register("constraint", schedule.command("monitor:probe"))
+                .unwrap()
+                .when(|| async {
+                    Err::<bool, _>(laravel::Error::from(std::io::Error::other(
+                        "constraint failed",
+                    )))
+                });
+            registry
+                .register("hook", schedule.command("monitor:probe"))
+                .unwrap()
+                .after(
+                    |_: laravel::event::Event<laravel::schedule::TaskResult>| async {
+                        Err::<(), _>(laravel::Error::from(std::io::Error::other("hook failed")))
+                    },
+                );
+        },
+    );
+    initialize(&app, "2026-11-30T12:00:00Z").await;
+    app.command("schedule:run").await.assert_exit_code(1);
+    app.scope(async || {
+        assert_eq!(
+            monitor
+                .logs("skip")
+                .await
+                .unwrap()
+                .iter()
+                .map(|log| log.kind.clone())
+                .collect::<Vec<_>>(),
+            ["skipped"]
+        );
+        let constraints = monitor.logs("constraint").await.unwrap();
+        assert_eq!(constraints.len(), 1);
+        assert_eq!(constraints[0].kind, "failed");
+        assert!(
+            constraints[0]
+                .failure_message
+                .as_deref()
+                .unwrap()
+                .contains("constraint failed")
+        );
+        let hooks = monitor.logs("hook").await.unwrap();
+        assert_eq!(
+            hooks
+                .iter()
+                .map(|log| log.kind.as_str())
+                .collect::<Vec<_>>(),
+            ["starting", "failed"]
+        );
+        assert_eq!(hooks[1].exit_code, Some(0));
+        assert!(
+            hooks[1]
+                .failure_message
+                .as_deref()
+                .unwrap()
+                .contains("hook failed")
+        );
+        let statuses = monitor
+            .statuses("2026-11-30T12:05:00.001Z".parse().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            statuses
+                .iter()
+                .map(|status| status.health)
+                .collect::<Vec<_>>(),
+            [Health::Failed, Health::Failed, Health::Late]
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cron_day_fields_use_the_same_union_semantics_as_native_tasks() {
+    let directory = tempfile::tempdir().unwrap();
+    let monitor = monitor("union", "0 2 15 * 1", 5);
+    let app = application(
+        &directory.path().join("monitor.sqlite"),
+        monitor.clone(),
+        Fails::default(),
+    );
+    initialize(&app, "2026-11-08T12:00:00Z").await;
+    app.scope(async || {
+        let statuses = monitor
+            .statuses("2026-11-09T02:05:00Z".parse().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            statuses[0].next_due_at,
+            "2026-11-09T02:00:00Z"
+                .parse::<Timestamp>()
+                .unwrap()
+                .as_millisecond()
+        );
+    })
+    .await;
+    at(&app, "2026-11-09T02:00:00Z");
+    app.command("schedule:run").await.assert_successful();
+    // The 15th is Sunday; either day field is sufficient.
+    at(&app, "2026-11-15T02:00:00Z");
+    app.command("schedule:run").await.assert_successful();
+    app.scope(async || assert_eq!(monitor.logs("union").await.unwrap().len(), 4))
+        .await;
+}
+
+async fn http_server(
+    responses: impl FnOnce(&str) -> Vec<(u16, serde_json::Value)>,
+) -> (
+    String,
+    tokio::task::JoinHandle<Vec<(String, serde_json::Value)>>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let responses = responses(&base);
+    let task = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for (status, body) in responses {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut data = Vec::new();
+            let (headers, body_start, length) = loop {
+                let mut chunk = [0; 4096];
+                let read = stream.read(&mut chunk).await.unwrap();
+                assert_ne!(read, 0);
+                data.extend_from_slice(&chunk[..read]);
+                if let Some(header_end) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+                    let headers = String::from_utf8(data[..header_end].to_vec()).unwrap();
+                    let length = headers
+                        .lines()
+                        .find_map(|line| {
+                            line.to_lowercase()
+                                .strip_prefix("content-length: ")
+                                .map(|length| length.parse::<usize>().unwrap())
+                        })
+                        .unwrap();
+                    break (headers, header_end + 4, length);
+                }
+            };
+            while data.len() < body_start + length {
+                let mut chunk = [0; 4096];
+                let read = stream.read(&mut chunk).await.unwrap();
+                assert_ne!(read, 0);
+                data.extend_from_slice(&chunk[..read]);
+            }
+            requests.push((
+                headers,
+                serde_json::from_slice(&data[body_start..body_start + length]).unwrap(),
+            ));
+            let body = serde_json::to_string(&body).unwrap();
+            stream.write_all(format!("HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        }
+        requests
+    });
+    (base, task)
+}
+
+#[tokio::test]
+async fn oh_dear_provisioning_and_pings_use_real_http_and_retain_failed_delivery_for_retry() {
+    use serde_json::json;
+    let (base, server) = http_server(|base| {
+        vec![
+            (
+                200,
+                json!([{"name": "probe", "ping_url": format!("{base}/ping/probe")} ]),
+            ),
+            (503, json!({})),
+            (200, json!({})),
+            (200, json!({})),
+        ]
+    })
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let monitor = monitor("probe", "*/10 * * * *", 45);
+    let fails = Fails::default();
+    let app = application(
+        &directory.path().join("monitor.sqlite"),
+        monitor.clone(),
+        fails.clone(),
+    );
+    initialize(&app, "2026-11-30T12:00:00Z").await;
+    let client = OhDear::new(&format!("{base}/api"), "test-token").unwrap();
+    app.scope(async || client.sync(42, &monitor).await)
+        .await
+        .unwrap();
+    app.command("schedule:run").await.assert_successful();
+    app.scope(async || {
+        assert!(client.flush_pings(10).await.is_err());
+        assert!(monitor.logs("probe").await.unwrap()[1].ping_pending);
+        assert_eq!(client.flush_pings(10).await.unwrap().sent, 1);
+        assert!(!monitor.logs("probe").await.unwrap()[1].ping_pending);
+    })
+    .await;
+    fails.0.store(true, Ordering::SeqCst);
+    at(&app, "2026-11-30T12:10:00Z");
+    app.command("schedule:run").await.assert_exit_code(1);
+    app.scope(async || assert_eq!(client.flush_pings(10).await.unwrap().sent, 1))
+        .await;
+    let requests = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        requests[0]
+            .0
+            .starts_with("POST /api/monitors/42/cron-checks/sync ")
+    );
+    assert!(
+        requests[0]
+            .0
+            .to_lowercase()
+            .contains("authorization: bearer test-token")
+    );
+    assert_eq!(
+        requests[0].1["cron_checks"][0],
+        json!({"name":"probe", "type":"cron", "cron_expression":"*/10 * * * *", "grace_time_in_minutes":45, "server_timezone":"UTC", "description":""})
+    );
+    assert!(requests[1].0.starts_with("POST /ping/probe/finished "));
+    assert_eq!(requests[1].1, requests[2].1);
+    assert_eq!(requests[1].1["exit_code"], 0);
+    assert!(requests[1].1["runtime"].as_f64().unwrap() >= 0.015);
+    assert!(requests[3].0.starts_with("POST /ping/probe/failed "));
+    assert!(
+        requests[3].1["failure_message"]
+            .as_str()
+            .unwrap()
+            .contains('7')
+    );
+}
+
+#[tokio::test]
+async fn pending_pings_survive_pruning_then_expire_without_network_requests() {
+    let directory = tempfile::tempdir().unwrap();
+    let monitor = monitor("probe", "0 * * * *", 5).send_starting_ping(true);
+    let app = application(
+        &directory.path().join("monitor.sqlite"),
+        monitor.clone(),
+        Fails::default(),
+    );
+    initialize(&app, "2026-10-30T12:00:00Z").await;
+    app.scope(async || {
+        monitor
+            .set_ping_url("probe", Some("http://127.0.0.1:1/ping"))
+            .await
+    })
+    .await
+    .unwrap();
+    app.command("schedule:run").await.assert_successful();
+    at(&app, "2026-11-30T12:00:00Z");
+    app.scope(async || {
+        assert_eq!(monitor.prune(30).await.unwrap(), 0);
+        let client = OhDear::new("http://127.0.0.1:1/api", "unused").unwrap();
+        let report = client.flush_pings(10).await.unwrap();
+        assert_eq!((report.sent, report.expired), (0, 2));
+        assert_eq!(monitor.prune(30).await.unwrap(), 2);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn real_child_process_success_and_failure_are_observed_by_the_native_scheduler() {
+    let directory = tempfile::tempdir().unwrap();
+    let monitor = ScheduleMonitor::new([
+        MonitoredTask::new("rust-version", "* * * * *").unwrap(),
+        MonitoredTask::new("rust-invalid", "* * * * *").unwrap(),
+    ])
+    .unwrap();
+    let app = with_schedule(
+        &directory.path().join("monitor.sqlite"),
+        monitor.clone(),
+        Fails::default(),
+        |schedule, registry| {
+            registry
+                .register("rust-version", schedule.exec("rustc"))
+                .unwrap()
+                .args(["--version"]);
+            registry
+                .register("rust-invalid", schedule.exec("rustc"))
+                .unwrap()
+                .args(["--invalid-monitor-test-option"]);
+        },
+    );
+    initialize(&app, "2026-11-30T12:00:00Z").await;
+    app.command("schedule:run").await.assert_exit_code(1);
+    app.scope(async || {
+        let success = monitor.logs("rust-version").await.unwrap();
+        assert_eq!(
+            success
+                .iter()
+                .map(|log| log.kind.as_str())
+                .collect::<Vec<_>>(),
+            ["starting", "finished"]
+        );
+        assert_eq!(success[1].exit_code, Some(0));
+        let failed = monitor.logs("rust-invalid").await.unwrap();
+        assert_eq!(
+            failed
+                .iter()
+                .map(|log| log.kind.as_str())
+                .collect::<Vec<_>>(),
+            ["starting", "failed"]
+        );
+        assert_ne!(failed[1].exit_code, Some(0));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_inflight_task_is_running_then_late_and_only_finishes_after_its_body_completes() {
+    let directory = tempfile::tempdir().unwrap();
+    let monitor = monitor("crawl", "0 2 * * 1", 45);
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let app = with_schedule(
+        &directory.path().join("monitor.sqlite"),
+        monitor.clone(),
+        Fails::default(),
+        {
+            let entered = entered.clone();
+            let release = release.clone();
+            move |schedule, registry| {
+                registry
+                    .register(
+                        "crawl",
+                        schedule.call(move || {
+                            let entered = entered.clone();
+                            let release = release.clone();
+                            async move {
+                                entered.notify_one();
+                                release.notified().await;
+                            }
+                        }),
+                    )
+                    .unwrap()
+                    .without_overlapping();
+            }
+        },
+    );
+    initialize(&app, "2026-11-30T02:00:00Z").await;
+    let run = tokio::spawn({
+        let app = app.clone();
+        async move { app.command("schedule:run").await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+    app.scope(async || {
+        assert_eq!(monitor.logs("crawl").await.unwrap().len(), 1);
+        assert_eq!(
+            monitor
+                .statuses("2026-11-30T02:45:00Z".parse().unwrap())
+                .await
+                .unwrap()[0]
+                .health,
+            Health::Running
+        );
+        assert_eq!(
+            monitor
+                .statuses("2026-11-30T02:45:00.001Z".parse().unwrap())
+                .await
+                .unwrap()[0]
+                .health,
+            Health::Late
+        );
+    })
+    .await;
+    // Another native run sees the real overlap lock, emits skipped, and cannot fake completion.
+    app.command("schedule:run").await.assert_successful();
+    app.scope(async || assert_eq!(monitor.logs("crawl").await.unwrap()[1].kind, "skipped"))
+        .await;
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .unwrap()
+        .unwrap()
+        .assert_successful();
+    app.scope(async || {
+        let logs = monitor.logs("crawl").await.unwrap();
+        assert_eq!(
+            logs.iter().map(|log| log.kind.as_str()).collect::<Vec<_>>(),
+            ["starting", "skipped", "finished"]
+        );
+        assert_eq!(
+            monitor
+                .statuses("2026-11-30T02:00:00Z".parse().unwrap())
+                .await
+                .unwrap()[0]
+                .health,
+            Health::Healthy
+        );
+    })
+    .await;
+}

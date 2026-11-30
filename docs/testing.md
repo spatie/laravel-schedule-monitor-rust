@@ -21,9 +21,9 @@ README.md and all Markdown pages in docs/ participate in rustdoc tests. Setup li
 Check the minimum supported Rust version:
 
 ```sh
-rustup toolchain install 1.89.0 --profile minimal
-cargo +1.89.0 test --locked --all-targets --all-features
-cargo +1.89.0 test --locked --doc --all-features
+rustup toolchain install 1.99.0 --profile minimal
+cargo +1.99.0 test --locked --all-targets --all-features
+cargo +1.99.0 test --locked --doc --all-features
 ```
 
 Check security advisories:
