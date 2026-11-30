@@ -1,0 +1,157 @@
+{
+    "sources": {
+        "application": "spatie/freek.dev@1ef00da4b032f18b1356adc1708cf0d12d4fa0c1 composer.lock",
+        "cron_expression": "dragonmantank/cron-expression v3.6.1@4189372ffeff09bf14f731f67a9de90c7b413ebe",
+        "laravel": "laravel/framework v13.44.1@8a8c4a84852869e13190d89f9da873cd9a70f14c Event::expressionPasses",
+        "php": "8.4.28"
+    },
+    "method": "PHP isDue receives the zoned local Y-m-d H:i:s string, as in Event::expressionPasses; default PHP timezone Europe/Brussels.",
+    "policy": "Rust matches literal local cron fields. Missing minutes are skipped; repeated matching minutes run twice. PHP gap compensation and extra 03:00/03:30 runs during repeated 02:00/02:30 are intentionally not reproduced.",
+    "timezone": "Europe/Brussels",
+    "cases": [
+        {
+            "expression": "0 3 * * *",
+            "instant": "2026-03-29T00:00:00Z",
+            "literal_due": false,
+            "php_due": false
+        },
+        {
+            "expression": "0 3 * * *",
+            "instant": "2026-03-29T01:00:00Z",
+            "literal_due": true,
+            "php_due": true
+        },
+        {
+            "expression": "0 3 * * *",
+            "instant": "2026-03-29T01:30:00Z",
+            "literal_due": false,
+            "php_due": false
+        },
+        {
+            "expression": "30 3 * * *",
+            "instant": "2026-03-29T01:00:00Z",
+            "literal_due": false,
+            "php_due": false
+        },
+        {
+            "expression": "30 3 * * *",
+            "instant": "2026-03-29T01:30:00Z",
+            "literal_due": true,
+            "php_due": true
+        },
+        {
+            "expression": "30 3 * * *",
+            "instant": "2026-03-29T02:30:00Z",
+            "literal_due": false,
+            "php_due": false
+        },
+        {
+            "expression": "0 2 * * 1",
+            "instant": "2026-03-29T00:00:00Z",
+            "literal_due": false,
+            "php_due": false
+        },
+        {
+            "expression": "0 2 * * 1",
+            "instant": "2026-03-29T01:00:00Z",
+            "literal_due": false,
+            "php_due": false
+        },
+        {
+            "expression": "0 2 * * 1",
+            "instant": "2026-03-30T00:00:00Z",
+            "literal_due": true,
+            "php_due": true
+        },
+        {
+            "expression": "0 2 * * 1",
+            "instant": "2026-03-30T01:00:00Z",
+            "literal_due": false,
+            "php_due": false
+        },
+        {
+            "expression": "0 2 * * 1",
+            "instant": "2026-10-25T00:00:00Z",
+            "literal_due": false,
+            "php_due": false
+        },
+        {
+            "expression": "0 2 * * 1",
+            "instant": "2026-10-25T01:00:00Z",
+            "literal_due": false,
+            "php_due": false
+        },
+        {
+            "expression": "0 2 * * 1",
+            "instant": "2026-10-26T00:00:00Z",
+            "literal_due": false,
+            "php_due": false
+        },
+        {
+            "expression": "0 2 * * 1",
+            "instant": "2026-10-26T01:00:00Z",
+            "literal_due": true,
+            "php_due": true
+        },
+        {
+            "expression": "0 3 * * *",
+            "instant": "2026-10-25T00:00:00Z",
+            "literal_due": false,
+            "php_due": true
+        },
+        {
+            "expression": "0 3 * * *",
+            "instant": "2026-10-25T01:00:00Z",
+            "literal_due": false,
+            "php_due": true
+        },
+        {
+            "expression": "0 3 * * *",
+            "instant": "2026-10-25T02:00:00Z",
+            "literal_due": true,
+            "php_due": true
+        },
+        {
+            "expression": "30 3 * * *",
+            "instant": "2026-10-25T00:30:00Z",
+            "literal_due": false,
+            "php_due": true
+        },
+        {
+            "expression": "30 3 * * *",
+            "instant": "2026-10-25T01:30:00Z",
+            "literal_due": false,
+            "php_due": true
+        },
+        {
+            "expression": "30 3 * * *",
+            "instant": "2026-10-25T02:30:00Z",
+            "literal_due": true,
+            "php_due": true
+        },
+        {
+            "expression": "30 2 * * *",
+            "instant": "2026-03-29T00:30:00Z",
+            "literal_due": false,
+            "php_due": false
+        },
+        {
+            "expression": "30 2 * * *",
+            "instant": "2026-03-29T01:30:00Z",
+            "literal_due": false,
+            "php_due": true
+        },
+        {
+            "expression": "30 2 * * *",
+            "instant": "2026-10-25T00:30:00Z",
+            "literal_due": true,
+            "php_due": true
+        },
+        {
+            "expression": "30 2 * * *",
+            "instant": "2026-10-25T01:30:00Z",
+            "literal_due": true,
+            "php_due": true
+        }
+    ]
+}

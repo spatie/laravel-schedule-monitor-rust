@@ -11,7 +11,7 @@ repository = "https://github.com/spatie/laravel-schedule-monitor-rust"
 readme = "README.md"
 keywords = ["spatie"]
 categories = ["development-tools"]
-include = ["/src/", "/tests/*.rs", "/build.rs", "/docs/", "/README.md", "/LICENSE.md", "/CHANGELOG.md", "/CONTRIBUTING.md", "/SECURITY.md", "/Cargo.lock"]
+include = ["/src/", "/tests/*.rs", "/tests/fixtures/", "/build.rs", "/docs/", "/README.md", "/LICENSE.md", "/CHANGELOG.md", "/CONTRIBUTING.md", "/SECURITY.md", "/Cargo.lock"]
 
 [lib]
 name = "spatie_schedule_monitor"

@@ -1109,3 +1109,66 @@ async fn local_three_oclock_tasks_do_not_run_during_the_repeated_two_oclock_hour
     })
     .await;
 }
+
+#[tokio::test]
+async fn pinned_php_dst_cases_follow_literal_blog_schedule_times() {
+    #[derive(serde::Deserialize)]
+    struct Fixture {
+        timezone: String,
+        cases: Vec<Case>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Case {
+        expression: String,
+        instant: String,
+        literal_due: bool,
+        php_due: bool,
+    }
+    let fixture: Fixture =
+        serde_json::from_str(include_str!("fixtures/timezone-php-3.6.1.json")).unwrap();
+    for case in fixture.cases {
+        let directory = tempfile::tempdir().unwrap();
+        let monitor = ScheduleMonitor::new([MonitoredTask::new("probe", &case.expression)
+            .unwrap()
+            .timezone(&fixture.timezone)
+            .unwrap()
+            .grace_minutes(45)])
+        .unwrap();
+        let app = application(
+            &directory.path().join("monitor.sqlite"),
+            monitor.clone(),
+            Fails::default(),
+        );
+        initialize(&app, &case.instant).await;
+        app.scope(async || {
+            let now: Timestamp = case.instant.parse().unwrap();
+            let status = monitor.statuses(now).await.unwrap().remove(0);
+            assert_eq!(
+                status.next_due_at == now.as_millisecond(),
+                case.literal_due,
+                "{} at {}",
+                case.expression,
+                case.instant
+            );
+            assert_eq!(status.deadline_at, status.next_due_at + 45 * 60_000);
+        })
+        .await;
+        app.command("schedule:run").await.assert_successful();
+        app.scope(async || {
+            let logs = monitor.logs("probe").await.unwrap();
+            assert_eq!(
+                logs.len(),
+                if case.literal_due { 2 } else { 0 },
+                "{} at {}; pinned PHP due={}",
+                case.expression,
+                case.instant,
+                case.php_due
+            );
+            if case.literal_due {
+                assert_eq!(logs[1].kind, "finished");
+                assert_eq!(logs[1].exit_code, Some(0));
+            }
+        })
+        .await;
+    }
+}
