@@ -35,10 +35,9 @@ fn at(app: &Application, timestamp: &str) {
 
 fn application(path: &std::path::Path, monitor: ScheduleMonitor, fails: Fails) -> Application {
     with_schedule(path, monitor, fails, |schedule, registration| {
-        for check in registration.cron_checks() {
-            registration
-                .register(&check.name, schedule.command("monitor:probe"))
-                .unwrap()
+        for definition in registration.definitions() {
+            definition
+                .register(schedule.command("monitor:probe"))
                 .without_overlapping();
         }
         schedule
@@ -56,13 +55,23 @@ fn with_schedule(
 ) -> Application {
     let mut connection = ConnectionConfig::new(format!("sqlite://{}?mode=rwc", path.display()));
     connection.max_connections = 1;
-    with_connection(connection, monitor, fails, define)
+    with_connection(
+        connection,
+        monitor,
+        fails,
+        spatie_schedule_monitor::Config {
+            retry_delay: Duration::ZERO,
+            ..Default::default()
+        },
+        define,
+    )
 }
 
 fn with_connection(
     connection: ConnectionConfig,
     monitor: ScheduleMonitor,
     fails: Fails,
+    policy: spatie_schedule_monitor::Config,
     define: impl FnOnce(&mut laravel::schedule::Schedule, &ScheduleMonitor) + 'static,
 ) -> Application {
     let registration = monitor.clone();
@@ -74,6 +83,8 @@ fn with_connection(
                 .with_config(move |config, _| {
                     config.database.default = "monitor".into();
                     config.database.add_connection("monitor", connection);
+                    config.queue.default = "database".into();
+                    config.set(policy);
                 })
                 .with_services(move |services| {
                     services.instance(fails);
@@ -177,6 +188,7 @@ async fn isolated_storage_preserves_source_tables(
         connection,
         monitor.clone(),
         fails.clone(),
+        Default::default(),
         move |schedule, _| {
             definition
                 .register(schedule.command("monitor:probe"))
@@ -752,7 +764,7 @@ async fn http_server(
                                 .strip_prefix("content-length: ")
                                 .map(|length| length.parse::<usize>().unwrap())
                         })
-                        .unwrap();
+                        .unwrap_or(0);
                     break (headers, header_end + 4, length);
                 }
             };
@@ -764,7 +776,11 @@ async fn http_server(
             }
             requests.push((
                 headers,
-                serde_json::from_slice(&data[body_start..body_start + length]).unwrap(),
+                if length == 0 {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::from_slice(&data[body_start..body_start + length]).unwrap()
+                },
             ));
             let body = serde_json::to_string(&body).unwrap();
             stream.write_all(format!("HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
@@ -783,6 +799,8 @@ async fn oh_dear_provisioning_and_pings_use_real_http_and_retain_failed_delivery
                 200,
                 json!([{"name": "probe", "ping_url": format!("{base}/ping/probe")} ]),
             ),
+            (503, json!({})),
+            (503, json!({})),
             (503, json!({})),
             (200, json!({})),
             (200, json!({})),
@@ -806,10 +824,16 @@ async fn oh_dear_provisioning_and_pings_use_real_http_and_retain_failed_delivery
         .unwrap();
     app.command("schedule:run").await.assert_successful();
     app.scope(async || {
+        let events = laravel::event::fake();
         assert!(client.flush_pings(&monitor, 10).await.is_err());
+        events.assert_dispatched_where::<spatie_schedule_monitor::OhDearPingFailed>(|event| {
+            event.attempts == 3 && event.status == Some(503) && event.log.kind == "finished"
+        });
         assert!(monitor.logs("probe").await.unwrap()[1].ping_pending);
+        assert!(monitor.tasks().await.unwrap()[0].last_pinged_at.is_none());
         assert_eq!(client.flush_pings(&monitor, 10).await.unwrap().sent, 1);
         assert!(!monitor.logs("probe").await.unwrap()[1].ping_pending);
+        assert!(monitor.tasks().await.unwrap()[0].last_pinged_at.is_some());
     })
     .await;
     fails.0.store(true, Ordering::SeqCst);
@@ -837,16 +861,87 @@ async fn oh_dear_provisioning_and_pings_use_real_http_and_retain_failed_delivery
         json!({"name":"probe", "type":"cron", "cron_expression":"*/10 * * * *", "grace_time_in_minutes":45, "server_timezone":"UTC", "description":""})
     );
     assert!(requests[1].0.starts_with("POST /ping/probe/finished "));
-    assert_eq!(requests[1].1, requests[2].1);
+    assert_eq!(requests[1].1, requests[4].1);
     assert_eq!(requests[1].1["exit_code"], 0);
     assert!(requests[1].1["runtime"].as_f64().unwrap() >= 0.015);
-    assert!(requests[3].0.starts_with("POST /ping/probe/failed "));
+    assert_eq!(requests.len(), 6);
+    assert!(requests[5].0.starts_with("POST /ping/probe/failed "));
     assert!(
-        requests[3].1["failure_message"]
+        requests[5].1["failure_message"]
             .as_str()
             .unwrap()
             .contains('7')
     );
+}
+
+#[tokio::test]
+async fn native_http_fakes_observe_retry_errors_and_the_strict_ping_expiry_boundary() {
+    use laravel::http::client;
+
+    let directory = tempfile::tempdir().unwrap();
+    let monitor = monitor("probe", "* * * * *", 5);
+    let app = application(
+        &directory.path().join("monitor.sqlite"),
+        monitor.clone(),
+        Fails::default(),
+    );
+    initialize(&app, "2026-11-30T12:00:00Z").await;
+    app.scope(async || {
+        monitor
+            .set_ping_url("probe", Some("https://monitor.example/ping-secret"))
+            .await
+            .unwrap();
+    })
+    .await;
+    app.command("schedule:run").await.assert_successful();
+    at(&app, "2026-11-30T12:01:00Z");
+    app.command("schedule:run").await.assert_successful();
+    at(&app, "2026-11-30T12:10:00Z");
+    app.scope(async || {
+        let failed = || client::response().status(503).body("response-secret");
+        let http = client::fake().prevent_stray_requests().with(
+            "https://monitor.example/ping-secret/finished",
+            client::sequence()
+                .push(failed())
+                .push(failed())
+                .push(failed())
+                .push(200),
+        );
+        let client = OhDear::new("https://api.example", "api-secret").unwrap();
+        let first = monitor.logs("probe").await.unwrap()[1].id;
+        let error = client.ping(&monitor, first).await.unwrap_err();
+        let details = format!("{error} {error:?}");
+        assert!(details.contains("503"));
+        for secret in [
+            "api-secret",
+            "ping-secret",
+            "response-secret",
+            "monitor.example",
+        ] {
+            assert!(!details.contains(secret));
+        }
+        http.assert_sent_count(3);
+        assert!(monitor.logs("probe").await.unwrap()[1].ping_pending);
+
+        at(&app, "2026-11-30T12:10:00.001Z");
+        let report = client.flush_pings(&monitor, 10).await.unwrap();
+        assert_eq!((report.sent, report.expired), (1, 1));
+        http.assert_sent_count(4);
+        assert!(
+            http.sent()
+                .iter()
+                .all(|request| request.header("authorization").is_none())
+        );
+        assert!(
+            monitor
+                .logs("probe")
+                .await
+                .unwrap()
+                .iter()
+                .all(|log| !log.ping_pending)
+        );
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -884,24 +979,31 @@ async fn pending_pings_survive_pruning_then_expire_without_network_requests() {
 #[tokio::test]
 async fn real_child_process_success_and_failure_are_observed_by_the_native_scheduler() {
     let directory = tempfile::tempdir().unwrap();
+    let output_directory = directory.path().to_owned();
     let monitor = ScheduleMonitor::new([
-        MonitoredTask::new("rust-version", "* * * * *").unwrap(),
-        MonitoredTask::new("rust-invalid", "* * * * *").unwrap(),
+        MonitoredTask::new("rust-version", "* * * * *")
+            .unwrap()
+            .store_output(true),
+        MonitoredTask::new("rust-invalid", "* * * * *")
+            .unwrap()
+            .store_output(true),
     ])
     .unwrap();
     let app = with_schedule(
         &directory.path().join("monitor.sqlite"),
         monitor.clone(),
         Fails::default(),
-        |schedule, registry| {
+        move |schedule, registry| {
             registry
                 .register("rust-version", schedule.exec("rustc"))
                 .unwrap()
-                .args(["--version"]);
+                .args(["--version"])
+                .send_output_to(output_directory.join("version.txt"));
             registry
                 .register("rust-invalid", schedule.exec("rustc"))
                 .unwrap()
-                .args(["--invalid-monitor-test-option"]);
+                .args(["--invalid-monitor-test-option"])
+                .send_output_to(output_directory.join("invalid.txt"));
         },
     );
     initialize(&app, "2026-11-30T12:00:00Z").await;
@@ -916,6 +1018,7 @@ async fn real_child_process_success_and_failure_are_observed_by_the_native_sched
             ["starting", "finished"]
         );
         assert_eq!(success[1].exit_code, Some(0));
+        assert!(success[1].output.as_deref().unwrap().starts_with("rustc "));
         let failed = monitor.logs("rust-invalid").await.unwrap();
         assert_eq!(
             failed
@@ -925,6 +1028,491 @@ async fn real_child_process_success_and_failure_are_observed_by_the_native_sched
             ["starting", "failed"]
         );
         assert_ne!(failed[1].exit_code, Some(0));
+        assert!(
+            failed[1]
+                .output
+                .as_deref()
+                .unwrap()
+                .contains("invalid-monitor-test-option")
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn remote_exclusion_cancels_pending_delivery_without_disabling_local_monitoring() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("monitor.sqlite");
+    let original = monitor("probe", "* * * * *", 5);
+    let app = application(&path, original.clone(), Fails::default());
+    initialize(&app, "2026-11-30T12:00:00Z").await;
+    app.scope(async || {
+        original
+            .set_ping_url("probe", Some("http://127.0.0.1:1/ping"))
+            .await
+    })
+    .await
+    .unwrap();
+    app.command("schedule:run").await.assert_successful();
+    app.scope(async || assert!(original.logs("probe").await.unwrap()[1].ping_pending))
+        .await;
+    drop(app);
+
+    let excluded = ScheduleMonitor::new([MonitoredTask::new("probe", "* * * * *")
+        .unwrap()
+        .monitor_at_oh_dear(false)])
+    .unwrap();
+    assert!(excluded.cron_checks().is_empty());
+    let app = application(&path, excluded.clone(), Fails::default());
+    initialize(&app, "2026-11-30T12:01:00Z").await;
+    app.command("schedule:run").await.assert_successful();
+    app.scope(async || {
+        let logs = excluded.logs("probe").await.unwrap();
+        assert_eq!(logs.len(), 4);
+        assert!(
+            logs.iter()
+                .all(|log| !log.ping_pending && log.output.is_none())
+        );
+        assert_eq!(
+            excluded.statuses(laravel::now().timestamp()).await.unwrap()[0].health,
+            Health::Healthy
+        );
+        assert!(
+            excluded
+                .set_ping_url("probe", Some("http://127.0.0.1:1/ping"))
+                .await
+                .is_err()
+        );
+        assert!(
+            excluded.tasks().await.unwrap()[0]
+                .registered_on_oh_dear_at
+                .is_none()
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn explicit_remote_commands_verify_and_register_missing_without_replacement() {
+    use serde_json::json;
+    let (base, server) = http_server(|base| {
+        vec![
+            (200, json!({"id": 42})),
+            (
+                200,
+                json!({"name":"probe", "ping_url":format!("{base}/unused"), "uuid":"fixture-uuid"}),
+            ),
+        ]
+    })
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let client = OhDear::new(&format!("{base}/api"), "fixture-token")
+        .unwrap()
+        .ping_endpoint(&format!("{base}/custom-ping"))
+        .unwrap();
+    let monitor = ScheduleMonitor::new([
+        MonitoredTask::new("probe", "0 * * * *").unwrap(),
+        MonitoredTask::new("local", "0 * * * *")
+            .unwrap()
+            .monitor_at_oh_dear(false),
+    ])
+    .unwrap()
+    .oh_dear(client);
+    let app = application(
+        &directory.path().join("monitor.sqlite"),
+        monitor.clone(),
+        Fails::default(),
+    );
+    initialize(&app, "2026-11-30T12:00:00Z").await;
+    app.command("schedule-monitor:verify --oh-dear 42")
+        .await
+        .assert_successful();
+    app.command("schedule-monitor:sync --keep-old --oh-dear 42")
+        .await
+        .assert_successful();
+    app.command("schedule-monitor:sync --keep-old --oh-dear 42")
+        .await
+        .assert_successful();
+    app.scope(async || {
+        let states = monitor.tasks().await.unwrap();
+        assert!(
+            states
+                .iter()
+                .find(|state| state.name == "probe")
+                .unwrap()
+                .registered_on_oh_dear_at
+                .is_some()
+        );
+        let url: Option<String> = laravel::db::table("monitored_scheduled_tasks")
+            .filter(laravel::db::col("name").eq("probe"))
+            .select(["ping_url"])
+            .first()
+            .await
+            .unwrap();
+        assert_eq!(url.unwrap(), format!("{base}/custom-ping/fixture-uuid"));
+        assert!(OhDear::new(&base, "").unwrap().verify(42).await.is_err());
+        assert!(
+            OhDear::new(&base, "fixture-token")
+                .unwrap()
+                .verify(0)
+                .await
+                .is_err()
+        );
+    })
+    .await;
+    let requests = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].0.starts_with("GET /api/monitors/42 "));
+    assert!(
+        requests[1]
+            .0
+            .starts_with("POST /api/monitors/42/cron-checks ")
+    );
+    assert_eq!(requests[1].1["name"], "probe");
+}
+
+#[derive(Clone, Debug, laravel::queue::Queueable)]
+struct CustomPing {
+    log_id: i64,
+}
+
+#[laravel::queue::job(name = "monitor-tests.custom-ping", tries = 7, queue = "type-default")]
+impl CustomPing {
+    async fn handle(
+        self,
+        monitor: Inject<ScheduleMonitor>,
+        client: Inject<OhDear>,
+        marker: Inject<Fails>,
+    ) -> laravel::Result<()> {
+        client.ping(&monitor, self.log_id).await?;
+        marker.0.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn native_database_worker_delivers_default_and_overridden_ping_jobs_on_configured_queue() {
+    use laravel::db::{self, col};
+    for custom in [false, true] {
+        let (base, server) =
+            http_server(|_| vec![(200, serde_json::json!({})), (200, serde_json::json!({}))]).await;
+        let directory = tempfile::tempdir().unwrap();
+        let marker = Fails::default();
+        let monitor = monitor("probe", "* * * * *", 5)
+            .oh_dear(OhDear::new(&base, "unused").unwrap())
+            .send_starting_ping(true);
+        let monitor = if custom {
+            monitor.ping_job(|log_id| CustomPing { log_id })
+        } else {
+            monitor.queue_pings()
+        };
+        let connection = ConnectionConfig::new(format!(
+            "sqlite://{}?mode=rwc",
+            directory.path().join("monitor.sqlite").display()
+        ));
+        let policy = spatie_schedule_monitor::Config {
+            retention_days: 0,
+            ping_queue: Some("monitor-tests".into()),
+            retry_delay: Duration::ZERO,
+            ..Default::default()
+        };
+        let app = with_connection(
+            connection,
+            monitor.clone(),
+            marker.clone(),
+            policy,
+            |schedule, registry| {
+                registry
+                    .register("probe", schedule.command("monitor:probe"))
+                    .unwrap();
+            },
+        );
+        initialize(&app, "2026-11-30T12:00:00Z").await;
+        app.scope(async || {
+            db::default_connection()
+                .unwrap()
+                .schema()
+                .create("jobs", |table| {
+                    table.id();
+                    table.string("queue");
+                    table.text("payload");
+                    table.integer("attempts").default(0);
+                    table.date_time("reserved_at").nullable();
+                    table.date_time("available_at");
+                    table.date_time("created_at");
+                })
+                .await
+                .unwrap();
+            monitor
+                .set_ping_url("probe", Some(&format!("{base}/ping/probe")))
+                .await
+                .unwrap();
+        })
+        .await;
+        app.command("schedule:run").await.assert_successful();
+        app.scope(async || {
+            let payloads: Vec<String> = db::table("jobs")
+                .filter(col("queue").eq("monitor-tests"))
+                .select(["payload"])
+                .get()
+                .await
+                .unwrap();
+            assert_eq!(payloads.len(), 2);
+            let expected = if custom {
+                "monitor-tests.custom-ping"
+            } else {
+                "schedule-monitor.ping"
+            };
+            assert!(payloads.iter().all(|payload| payload.contains(expected)));
+            assert!(
+                monitor
+                    .logs("probe")
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|log| log.ping_pending)
+            );
+            assert!(monitor.tasks().await.unwrap()[0].last_pinged_at.is_none());
+        })
+        .await;
+        app.command("queue:work database --queue monitor-tests --stop-when-empty --sleep 0")
+            .await
+            .assert_successful();
+        app.scope(async || {
+            assert_eq!(db::table("jobs").count().await.unwrap(), 0);
+            assert!(
+                monitor
+                    .logs("probe")
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|log| !log.ping_pending)
+            );
+            assert!(monitor.tasks().await.unwrap()[0].last_pinged_at.is_some());
+        })
+        .await;
+        assert_eq!(marker.0.load(Ordering::SeqCst), custom);
+        let requests = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(requests[0].0.starts_with("POST /ping/probe/starting "));
+        assert!(requests[1].0.starts_with("POST /ping/probe/finished "));
+        assert_eq!(requests[1].1, serde_json::json!({"exit_code": 0}));
+        assert!(
+            requests
+                .iter()
+                .all(|(headers, _)| !headers.to_lowercase().contains("authorization:"))
+        );
+        at(&app, "2026-11-30T12:00:00.001Z");
+        app.command("schedule-monitor:prune")
+            .await
+            .assert_successful();
+        app.scope(async || {
+            assert!(monitor.logs("probe").await.unwrap().is_empty());
+            assert!(monitor.tasks().await.unwrap()[0].last_finished_at.is_some());
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn native_schema_upgrade_is_additive_idempotent_and_preserves_existing_health_and_logs() {
+    let directory = tempfile::tempdir().unwrap();
+    let monitor = monitor("probe", "* * * * *", 5);
+    let app = application(
+        &directory.path().join("monitor.sqlite"),
+        monitor.clone(),
+        Fails::default(),
+    );
+    initialize(&app, "2026-11-30T12:00:00Z").await;
+    app.command("schedule:run").await.assert_successful();
+    app.scope(async || {
+        let before = monitor.tasks().await.unwrap()[0].last_finished_at;
+        let connection = laravel::db::default_connection().unwrap();
+        connection
+            .schema()
+            .alter("monitored_scheduled_tasks", |table| {
+                table.drop_column("last_pinged_at");
+                table.drop_column("registered_on_oh_dear_at");
+            })
+            .await
+            .unwrap();
+        connection
+            .schema()
+            .alter("monitored_scheduled_task_log_items", |table| {
+                table.drop_column("output");
+            })
+            .await
+            .unwrap();
+        monitor.migrate().await.unwrap();
+        monitor.migrate().await.unwrap();
+        assert_eq!(monitor.tasks().await.unwrap()[0].last_finished_at, before);
+        assert_eq!(monitor.logs("probe").await.unwrap().len(), 2);
+    })
+    .await;
+}
+
+#[laravel::model::model(table = "monitored_scheduled_tasks", hooks)]
+struct ApplicationTask {
+    #[key]
+    name: String,
+    running: bool,
+    last_started_at: Option<i64>,
+    last_finished_at: Option<i64>,
+    last_failed_at: Option<i64>,
+    last_skipped_at: Option<i64>,
+    last_completed_at: Option<i64>,
+    last_result: Option<String>,
+    policy_applied: bool,
+}
+
+impl laravel::model::Hooks for ApplicationTask {
+    async fn updating(&mut self, _: &laravel::model::Changes<Self>) -> laravel::Result<()> {
+        self.policy_applied = true;
+        Ok(())
+    }
+}
+
+#[laravel::model::model(table = "monitored_scheduled_task_log_items", hooks)]
+struct ApplicationLog {
+    id: i64,
+    task_name: String,
+    kind: String,
+    #[column("created_at")]
+    event_at: i64,
+    runtime_ms: Option<i64>,
+    exit_code: Option<i32>,
+    failure_message: Option<String>,
+    output: Option<String>,
+    ping_pending: bool,
+}
+
+impl laravel::model::Hooks for ApplicationLog {
+    async fn creating(log: &mut laravel::model::Draft<Self>) -> laravel::Result<()> {
+        log.set(Self::output, Some("application model policy".to_owned()));
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct ApplicationModels;
+
+impl spatie_schedule_monitor::MonitorStore for ApplicationModels {
+    fn migrate<'a>(
+        &'a self,
+        monitor: &'a ScheduleMonitor,
+    ) -> spatie_schedule_monitor::StoreFuture<'a, ()> {
+        Box::pin(async move {
+            spatie_schedule_monitor::DatabaseStore
+                .migrate(monitor)
+                .await?;
+            let connection = laravel::db::default_connection()?;
+            if !connection
+                .schema()
+                .has_column("monitored_scheduled_tasks", "policy_applied")
+                .await?
+            {
+                connection
+                    .schema()
+                    .alter("monitored_scheduled_tasks", |table| {
+                        table.boolean("policy_applied").default(false);
+                    })
+                    .await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn record<'a>(
+        &'a self,
+        monitor: &'a ScheduleMonitor,
+        log: spatie_schedule_monitor::NewLog<'a>,
+    ) -> spatie_schedule_monitor::StoreFuture<'a, i64> {
+        Box::pin(async move {
+            laravel::db::transaction(async |_| {
+                let mut task = ApplicationTask::find(log.task_name)
+                    .await?
+                    .ok_or_else(|| std::io::Error::other("sync first"))?;
+                let now = laravel::now().timestamp().as_millisecond();
+                let ping = log.ping
+                    && spatie_schedule_monitor::DatabaseStore
+                        .ping_url(monitor, log.task_name)
+                        .await?
+                        .is_some();
+                let saved = ApplicationLog::create()
+                    .task_name(log.task_name)
+                    .kind(log.kind)
+                    .event_at(now)
+                    .runtime_ms(log.runtime_ms)
+                    .exit_code(log.exit_code)
+                    .failure_message(log.failure_message.map(str::to_owned))
+                    .output(log.output.map(str::to_owned))
+                    .ping_pending(ping)
+                    .await?;
+                let update = task.update();
+                let update = match log.kind {
+                    "starting" => update.last_started_at(Some(now)).running(true),
+                    "finished" => update
+                        .last_finished_at(Some(now))
+                        .last_completed_at(Some(now))
+                        .last_result(Some("finished".to_owned()))
+                        .running(false),
+                    "failed" => update
+                        .last_failed_at(Some(now))
+                        .last_completed_at(Some(now))
+                        .last_result(Some("failed".to_owned()))
+                        .running(false),
+                    _ => update.last_skipped_at(Some(now)),
+                };
+                update.await?;
+                Ok(saved.id)
+            })
+            .await
+        })
+    }
+}
+
+#[tokio::test]
+async fn custom_task_and_log_models_run_native_hooks_and_persist_real_scheduler_results() {
+    let directory = tempfile::tempdir().unwrap();
+    let monitor = monitor("probe", "* * * * *", 5).store(ApplicationModels);
+    let fails = Fails::default();
+    let app = application(
+        &directory.path().join("monitor.sqlite"),
+        monitor.clone(),
+        fails.clone(),
+    );
+    initialize(&app, "2026-11-30T12:00:00Z").await;
+    app.command("schedule:run").await.assert_successful();
+    fails.0.store(true, Ordering::SeqCst);
+    at(&app, "2026-11-30T12:01:00Z");
+    app.command("schedule:run").await.assert_exit_code(1);
+    app.scope(async || {
+        assert!(
+            ApplicationTask::find("probe")
+                .await
+                .unwrap()
+                .unwrap()
+                .policy_applied
+        );
+        let logs = monitor.logs("probe").await.unwrap();
+        assert_eq!(
+            logs.iter().map(|log| log.kind.as_str()).collect::<Vec<_>>(),
+            ["starting", "finished", "starting", "failed"]
+        );
+        assert!(
+            logs.iter()
+                .all(|log| log.output.as_deref() == Some("application model policy"))
+        );
+        assert_eq!(
+            monitor.statuses(laravel::now().timestamp()).await.unwrap()[0].health,
+            Health::Failed
+        );
+        assert!(monitor.tasks().await.unwrap()[0].last_finished_at.is_some());
     })
     .await;
 }

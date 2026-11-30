@@ -5,7 +5,7 @@
 
 Record starts, successful completions, failures, skips and runtimes from the native scheduler. Store history in the application's database, check completion deadlines, and optionally deliver Oh Dear pings through a durable outbox.
 
-This package is private and has `publish = false`. Do not publish its docs or integration details without approval.
+This package has `publish = false` and is not available on crates.io.
 
 ## Support us
 
@@ -45,7 +45,7 @@ monitor.register("search-crawl", schedule.command("site-search:crawl --sync"))?
 # }
 ```
 
-Call `monitor.clone().install(builder)` to register listeners and commands. Inside `with_schedule`, call `register` on a validated `MonitoredTask` cloned into the monitor, or use the fallible `monitor.register` lookup. Run `monitor.migrate()` in a database migration, then `schedule-monitor:sync` before the first scheduler invocation. If another schema owns the default tables, choose unused names with `.table_names(tasks, logs)?` before cloning or installing. All storage operations share those names. See the [usage guide](docs/usage.md) for an executable application example.
+Call `monitor.clone().install(builder)` or register `service_provider(monitor)` with the native provider list. The provider uses `spatie-laravel-package-tools` for typed configuration, listeners and commands. Inside `with_schedule`, call `register` on a validated `MonitoredTask` cloned into the monitor, or use the fallible `monitor.register` lookup. Run `monitor.migrate()` in a database migration, then `schedule-monitor:sync` before the first scheduler invocation. If another schema owns the default tables, choose unused names with `.table_names(tasks, logs)?` before cloning or installing. All default storage operations share those names. See the [usage guide](docs/usage.md) for an executable application example.
 
 The scheduler waits for concurrent tasks to finish. The task above runs at Monday `02:00` Brussels time, with a deadline 45 elapsed minutes later. It becomes late strictly after that deadline. A failure stays failed until a later success, and skipping a run never counts as success.
 
@@ -60,11 +60,11 @@ The scheduler waits for concurrent tasks to finish. The task above runs at Monda
 
 ## Commands
 
-`schedule-monitor:sync [--keep-old]` synchronizes local definitions, preserving history for retained tasks. Without `--keep-old`, removed definitions and their logs are deleted. It never changes an external monitor.
+`schedule-monitor:sync [--keep-old]` synchronizes local definitions, preserving history for retained tasks. Without `--keep-old`, removed definitions and their logs are deleted. Remote synchronization requires the explicit `--oh-dear <monitor-id>` option. With `--keep-old`, it registers missing checks without replacing remote ones; without it, it replaces that remote monitor's checks.
 
-`schedule-monitor:list` writes JSON health. `schedule-monitor:verify` exits with status 1 for failed or late tasks, or unsynchronized definitions. `schedule-monitor:prune [--days 30]` deletes logs strictly older than the retention period, keeping task health and pending pings.
+`schedule-monitor:list` writes JSON health. `schedule-monitor:verify` exits with status 1 for failed or late tasks, or unsynchronized definitions. Its optional `--oh-dear <monitor-id>` also verifies remote credentials and connectivity with a GET. `schedule-monitor:prune [--days <days>]` deletes logs strictly older than the configured retention period, defaulting to 30 days, while keeping task health and pending pings.
 
-Oh Dear provisioning and delivery are explicit API operations. See [monitoring and Oh Dear](docs/monitoring.md). Nothing sends HTTP requests merely because the package is installed.
+Oh Dear provisioning and delivery require explicit opt-in. Use `.queue_pings()` for native queued delivery or `.ping_job(factory)` for an application job with its own options. Use `.store(application_store)` to replace task/log persistence with custom native models. See [monitoring and Oh Dear](docs/monitoring.md) and [customization](docs/customization.md). Nothing sends HTTP requests merely because the package is installed.
 
 ## Testing
 

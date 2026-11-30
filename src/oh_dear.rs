@@ -1,12 +1,13 @@
-use std::fmt;
-use std::time::Duration;
+use std::{collections::BTreeSet, fmt, time::Duration};
 
-use laravel::db::{self, col, values};
-use serde::{Deserialize, Serialize};
+use laravel::http::{
+    Method,
+    client::{self, reqwest},
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 
-use crate::ScheduleMonitor;
-use crate::storage;
+use crate::{Config, LogItem, RegistrationError, ScheduleMonitor, storage};
 
 /// A schedule definition sent to Oh Dear, including its explicit IANA timezone.
 #[derive(Clone, Debug, Serialize)]
@@ -26,11 +27,12 @@ pub struct CronCheck {
 }
 
 impl ScheduleMonitor {
-    /// Build Oh Dear definitions without making network requests.
+    /// Build remote-enabled definitions without making network requests.
     #[must_use]
     pub fn cron_checks(&self) -> Vec<CronCheck> {
         self.tasks
             .values()
+            .filter(|task| task.monitor_at_oh_dear)
             .map(|task| CronCheck {
                 name: task.name.clone(),
                 r#type: "cron",
@@ -42,49 +44,31 @@ impl ScheduleMonitor {
             .collect()
     }
 
-    /// Bind an already provisioned ping URL locally. Does not call the external monitor.
-    /// Pass `None` to disable future pings and discard any currently pending ones for the task.
+    /// Bind an already provisioned ping URL locally. Does not contact the external monitor.
+    /// `None` discards pending pings as well. Remote-excluded tasks cannot bind a URL.
     pub async fn set_ping_url(&self, name: &str, url: Option<&str>) -> laravel::Result<()> {
-        if !self.tasks.contains_key(name) {
-            return Err(crate::RegistrationError::UnknownTask(name.to_owned()).into());
-        }
+        let definition = self
+            .tasks
+            .get(name)
+            .ok_or_else(|| RegistrationError::UnknownTask(name.to_owned()))?;
         if let Some(url) = url {
+            if !definition.monitor_at_oh_dear {
+                return Err(std::io::Error::other("task excludes remote monitoring").into());
+            }
             validate_url(url)?;
         }
-        db::transaction(async |_| {
-            let updated = db::table(self.tasks_table.as_str())
-                .filter(col("name").eq(name))
-                .update(values! { ping_url: url })
-                .await?;
-            if updated == 0
-                && !db::table(self.tasks_table.as_str())
-                    .filter(col("name").eq(name))
-                    .exists()
-                    .await?
-            {
-                return Err(
-                    crate::RegistrationError::UnknownTask(format!("{name}: sync first")).into(),
-                );
-            }
-            if url.is_none() {
-                db::table(self.logs_table.as_str())
-                    .filter(col("task_name").eq(name))
-                    .update(values! { ping_pending: false })
-                    .await?;
-            }
-            Ok(())
-        })
-        .await
+        self.store.set_ping_url(self, name, url).await
     }
 }
 
-/// Explicit Oh Dear HTTP operations. Constructing a client and installing listeners sends nothing.
-/// Debug output hides API tokens and URLs. Use one outbox consumer to avoid duplicate delivery.
+/// Explicit HTTP operations. Construction and provider registration send nothing.
+/// Debug hides credentials and URLs. Do not run manual flushing alongside queued consumers.
 #[derive(Clone)]
 pub struct OhDear {
-    client: reqwest::Client,
+    client: client::Client,
     api_url: String,
     token: String,
+    ping_endpoint: Option<String>,
 }
 
 impl fmt::Debug for OhDear {
@@ -110,132 +94,285 @@ fn validate_url(url: &str) -> laravel::Result<()> {
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct RemoteCheck {
+    name: String,
+    ping_url: String,
+    uuid: Option<String>,
+}
+
 impl OhDear {
-    /// Create a bounded-time client. Supply the API base URL and token at runtime.
+    /// Create a ten-second bounded client. Supply API base URL and token at runtime.
     pub fn new(api_url: &str, token: impl Into<String>) -> laravel::Result<Self> {
         validate_url(api_url)?;
         Ok(Self {
-            client: reqwest::Client::builder()
+            client: client::Client::new()
                 .timeout(Duration::from_secs(10))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?,
+                .configure_transport(|transport| {
+                    transport
+                        .redirect(reqwest::redirect::Policy::none())
+                        .retry(reqwest::retry::never())
+                }),
             api_url: api_url.trim_end_matches('/').to_owned(),
             token: token.into(),
+            ping_endpoint: None,
         })
     }
 
-    /// Replace a remote monitor's cron checks and save returned ping URLs locally.
-    ///
-    /// This is an external write and may remove remote checks absent from this registry.
-    /// Call only with explicit authorization for that monitor. Local `sync` never calls this.
-    pub async fn sync(&self, monitor_id: u64, monitor: &ScheduleMonitor) -> laravel::Result<()> {
-        #[derive(Deserialize)]
-        struct RemoteCheck {
-            name: String,
-            ping_url: String,
+    /// Use a custom ping origin/path followed by the remote check UUID when binding sync results.
+    /// Does not change existing bindings or send requests. Ping requests never include the API token.
+    pub fn ping_endpoint(mut self, url: &str) -> laravel::Result<Self> {
+        validate_url(url)?;
+        self.ping_endpoint = Some(url.trim_end_matches('/').to_owned());
+        Ok(self)
+    }
+
+    async fn api<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        data: Option<serde_json::Value>,
+    ) -> laravel::Result<T> {
+        if self.token.trim().is_empty() {
+            return Err(std::io::Error::other("Oh Dear API token is missing").into());
         }
+        let mut request = self
+            .client
+            .request(method, format!("{}/{}", self.api_url, path))
+            .token(&self.token);
+        if let Some(data) = data {
+            request = request.json(&data);
+        }
+        Ok(request
+            .ensure_successful()
+            .await
+            .map_err(OhDearError::from_request)?
+            .json()
+            .map_err(|_| OhDearError::InvalidResponse)?)
+    }
+
+    /// Explicitly verify credentials and monitor connectivity with a GET, without mutating it.
+    pub async fn verify(&self, monitor_id: u64) -> laravel::Result<()> {
+        if monitor_id == 0 {
+            return Err(std::io::Error::other("Oh Dear monitor id is missing").into());
+        }
+        let _: serde_json::Value = self
+            .api(Method::GET, &format!("monitors/{monitor_id}"), None)
+            .await?;
+        Ok(())
+    }
+
+    fn ping_url(&self, check: &RemoteCheck) -> laravel::Result<String> {
+        let url = if let Some(endpoint) = &self.ping_endpoint {
+            let uuid = check
+                .uuid
+                .as_deref()
+                .filter(|uuid| {
+                    !uuid.is_empty() && uuid.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                })
+                .ok_or_else(|| std::io::Error::other("missing or invalid remote check UUID"))?;
+            format!("{endpoint}/{uuid}")
+        } else {
+            check.ping_url.clone()
+        };
+        validate_url(&url)?;
+        Ok(url)
+    }
+
+    async fn local_checks(
+        &self,
+        monitor: &ScheduleMonitor,
+    ) -> laravel::Result<(Vec<CronCheck>, Vec<crate::TaskState>)> {
         let states = monitor.tasks().await?;
-        for name in monitor.tasks.keys() {
-            if !states.iter().any(|state| &state.name == name) {
-                return Err(crate::RegistrationError::UnknownTask(format!(
-                    "{name}: sync locally first"
+        let checks = monitor.cron_checks();
+        for check in &checks {
+            if !states.iter().any(|state| state.name == check.name) {
+                return Err(RegistrationError::UnknownTask(format!(
+                    "{}: sync locally first",
+                    check.name
                 ))
                 .into());
             }
         }
-        let response = self
-            .client
-            .post(format!(
-                "{}/monitors/{monitor_id}/cron-checks/sync",
-                self.api_url
-            ))
-            .bearer_auth(&self.token)
-            .json(&json!({ "cron_checks": monitor.cron_checks() }))
-            .send()
-            .await
-            .map_err(reqwest::Error::without_url)?
-            .error_for_status()
-            .map_err(reqwest::Error::without_url)?;
-        let checks: Vec<RemoteCheck> =
-            response.json().await.map_err(reqwest::Error::without_url)?;
-        let mut seen = std::collections::BTreeSet::new();
+        Ok((checks, states))
+    }
+
+    /// Replace remote checks, potentially deleting remote entries absent from this registry.
+    /// This external write requires explicit authorization. Local `sync` never calls it.
+    pub async fn sync(&self, monitor_id: u64, monitor: &ScheduleMonitor) -> laravel::Result<()> {
+        let (definitions, _) = self.local_checks(monitor).await?;
+        let checks: Vec<RemoteCheck> = self
+            .api(
+                Method::POST,
+                &format!("monitors/{monitor_id}/cron-checks/sync"),
+                Some(json!({"cron_checks": definitions})),
+            )
+            .await?;
+        let expected: BTreeSet<_> = definitions
+            .iter()
+            .map(|check| check.name.as_str())
+            .collect();
+        let mut seen = BTreeSet::new();
+        let mut bindings = Vec::new();
         for check in &checks {
-            validate_url(&check.ping_url)?;
-            if !monitor.tasks.contains_key(&check.name) || !seen.insert(&check.name) {
-                return Err(crate::RegistrationError::UnknownTask(check.name.clone()).into());
+            if !expected.contains(check.name.as_str()) || !seen.insert(check.name.as_str()) {
+                return Err(RegistrationError::UnknownTask(check.name.clone()).into());
             }
+            bindings.push((&check.name, self.ping_url(check)?));
         }
-        if seen.len() != monitor.tasks.len() {
+        if seen != expected {
             return Err(std::io::Error::other("incomplete cron check sync response").into());
         }
-        db::transaction(async |_| {
-            for check in checks {
-                monitor
-                    .set_ping_url(&check.name, Some(&check.ping_url))
-                    .await?;
+        laravel::db::transaction(async |_| {
+            for (name, url) in bindings {
+                monitor.set_ping_url(name, Some(&url)).await?;
             }
             Ok(())
         })
         .await
     }
 
-    /// Deliver at most `limit` pending pings, oldest first, expiring pings older than ten minutes.
-    ///
-    /// A failed HTTP call returns an error and retains that ping for the next invocation.
-    /// Successful delivery is at-least-once: a crash before the local acknowledgement may resend.
-    /// Run separately from scheduled work; the scheduler never waits for network delivery.
+    /// Create only locally unregistered remote checks, without replacing or deleting any.
+    /// Each successful binding is persisted before the next request. This is an external write.
+    pub async fn register_missing(
+        &self,
+        monitor_id: u64,
+        monitor: &ScheduleMonitor,
+    ) -> laravel::Result<()> {
+        let (checks, states) = self.local_checks(monitor).await?;
+        for definition in checks {
+            if states.iter().any(|state| {
+                state.name == definition.name && state.registered_on_oh_dear_at.is_some()
+            }) {
+                continue;
+            }
+            let check: RemoteCheck = self
+                .api(
+                    Method::POST,
+                    &format!("monitors/{monitor_id}/cron-checks"),
+                    Some(json!(definition)),
+                )
+                .await?;
+            if check.name != definition.name {
+                return Err(RegistrationError::UnknownTask(check.name).into());
+            }
+            monitor
+                .set_ping_url(&check.name, Some(&self.ping_url(&check)?))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Deliver at most `limit` pending entries, oldest first. Uses the typed runtime retry policy.
+    /// Failed delivery retains the entry; a crash after HTTP success may cause duplicate delivery.
     pub async fn flush_pings(
         &self,
         monitor: &ScheduleMonitor,
         limit: u32,
     ) -> laravel::Result<PingReport> {
-        let pending: Vec<storage::LogItem> = db::table(monitor.logs_table.as_str())
-            .filter(col("ping_pending").eq(true))
-            .order_by("id")
-            .limit(u64::from(limit))
-            .get()
-            .await?;
+        self.deliver(monitor, limit, None).await
+    }
+
+    /// Deliver exactly one queued entry if it is still pending. Missing or disabled entries do nothing.
+    pub async fn ping(
+        &self,
+        monitor: &ScheduleMonitor,
+        log_id: i64,
+    ) -> laravel::Result<PingReport> {
+        self.deliver(monitor, 1, Some(log_id)).await
+    }
+
+    async fn deliver(
+        &self,
+        monitor: &ScheduleMonitor,
+        limit: u32,
+        id: Option<i64>,
+    ) -> laravel::Result<PingReport> {
+        let policy = laravel::config().section::<Config>().clone();
+        let lifetime = i64::try_from(policy.ping_lifetime.as_millis()).unwrap_or(i64::MAX);
+        let pending = monitor.store.pending_pings(monitor, limit, id).await?;
         let mut report = PingReport::default();
         for log in pending {
-            if log.created_at < storage::now_ms() - 600_000 {
-                db::table(monitor.logs_table.as_str())
-                    .filter(col("id").eq(log.id))
-                    .update(values! { ping_pending: false })
-                    .await?;
+            if log.created_at < storage::now_ms().saturating_sub(lifetime) {
+                monitor.store.acknowledge_ping(monitor, &log, false).await?;
                 report.expired += 1;
                 continue;
             }
-            let url: Option<Option<String>> = db::table(monitor.tasks_table.as_str())
-                .filter(col("name").eq(log.task_name.clone()))
-                .select(["ping_url"])
-                .first()
-                .await?;
-            let Some(Some(url)) = url else {
-                return Err(crate::RegistrationError::UnknownTask(log.task_name).into());
+            let Some(url) = monitor.store.ping_url(monitor, &log.task_name).await? else {
+                monitor.store.acknowledge_ping(monitor, &log, false).await?;
+                continue;
             };
             let data = match log.kind.as_str() {
+                "finished" if monitor.send_starting_ping => json!({"exit_code": log.exit_code}),
                 "finished" => {
                     json!({"runtime": log.runtime_ms.map(|ms| ms as f64 / 1000.0), "exit_code": log.exit_code})
                 }
                 "failed" => json!({"failure_message": log.failure_message}),
                 _ => json!({}),
             };
-            self.client
-                .post(format!("{}/{}", url.trim_end_matches('/'), log.kind))
-                .json(&data)
-                .send()
-                .await
-                .map_err(reqwest::Error::without_url)?
-                .error_for_status()
-                .map_err(reqwest::Error::without_url)?;
-            db::table(monitor.logs_table.as_str())
-                .filter(col("id").eq(log.id))
-                .update(values! { ping_pending: false })
-                .await?;
+            for attempt in 1..=policy.ping_attempts.max(1) {
+                let response = self
+                    .client
+                    .post(format!("{}/{}", url.trim_end_matches('/'), log.kind))
+                    .json(&data)
+                    .ensure_successful()
+                    .await;
+                match response {
+                    Ok(_) => break,
+                    Err(error) if attempt == policy.ping_attempts.max(1) => {
+                        laravel::event::dispatch(OhDearPingFailed {
+                            log: log.clone(),
+                            attempts: attempt,
+                            status: error.response().map(|response| response.status().as_u16()),
+                        })
+                        .await?;
+                        return Err(OhDearError::from_request(error).into());
+                    }
+                    Err(_) => laravel::task::sleep(policy.retry_delay).await,
+                }
+            }
+            monitor.store.acknowledge_ping(monitor, &log, true).await?;
             report.sent += 1;
         }
         Ok(report)
     }
+}
+
+/// Safe HTTP failure details without secret ping paths, request headers or response bodies.
+#[derive(Clone, Debug, thiserror::Error)]
+pub enum OhDearError {
+    /// The native HTTP client could not complete a successful request.
+    #[error("Oh Dear request failed (status {status:?}, timeout {timed_out})")]
+    Request {
+        /// HTTP status when a response arrived.
+        status: Option<u16>,
+        /// Whether the request timed out.
+        timed_out: bool,
+    },
+    /// A successful API response did not match the expected JSON shape.
+    #[error("invalid Oh Dear API response")]
+    InvalidResponse,
+}
+
+impl OhDearError {
+    fn from_request(error: client::Error) -> Self {
+        Self::Request {
+            status: error.response().map(|response| response.status().as_u16()),
+            timed_out: error.is_timeout(),
+        }
+    }
+}
+
+/// Dispatched through the native event dispatcher after a ping's HTTP attempts are exhausted.
+/// Intentionally omits credentials, ping URLs, request headers and response bodies.
+#[derive(Clone, Debug)]
+pub struct OhDearPingFailed {
+    /// Pending persisted event; it remains available for a later retry.
+    pub log: LogItem,
+    /// HTTP attempts made in this delivery pass.
+    pub attempts: u32,
+    /// HTTP status, absent for transport errors.
+    pub status: Option<u16>,
 }
 
 /// One explicit outbox delivery pass.
@@ -243,6 +380,6 @@ impl OhDear {
 pub struct PingReport {
     /// Successfully delivered and acknowledged pings.
     pub sent: u32,
-    /// Pings discarded because they were more than ten minutes old.
+    /// Pings discarded because they exceeded the configured lifetime.
     pub expired: u32,
 }

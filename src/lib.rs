@@ -1,23 +1,27 @@
 #![doc = include_str!("../README.md")]
 
 mod commands;
+mod config;
+mod jobs;
+mod listeners;
 mod oh_dear;
+mod provider;
 mod storage;
+mod store;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use laravel::container::Inject;
-use laravel::event::Event;
 use laravel::foundation::ApplicationBuilder;
-use laravel::schedule::events::{
-    ScheduledTaskFailed, ScheduledTaskFinished, ScheduledTaskSkipped, ScheduledTaskStarting,
-};
 use laravel::schedule::{Task, TaskInfo};
 use serde::Serialize;
 
-pub use oh_dear::{CronCheck, OhDear, PingReport};
+pub use config::Config;
+pub use jobs::PingOhDearJob;
+pub use oh_dear::{CronCheck, OhDear, OhDearError, OhDearPingFailed, PingReport};
+pub use provider::service_provider;
 pub use storage::{LogItem, TaskState};
+pub use store::{DatabaseStore, MonitorStore, NewLog, StoreFuture};
 
 /// Invalid monitor registration. Database and listener operations use `laravel::Result`.
 #[derive(Debug, thiserror::Error)]
@@ -46,6 +50,8 @@ pub struct MonitoredTask {
     expression: String,
     timezone: String,
     grace_minutes: u32,
+    monitor_at_oh_dear: bool,
+    store_output: bool,
 }
 
 impl MonitoredTask {
@@ -71,6 +77,8 @@ impl MonitoredTask {
             expression,
             timezone: "UTC".into(),
             grace_minutes: 5,
+            monitor_at_oh_dear: true,
+            store_output: false,
         };
         task.crontabs()?;
         Ok(task)
@@ -81,6 +89,46 @@ impl MonitoredTask {
     pub const fn grace_minutes(mut self, minutes: u32) -> Self {
         self.grace_minutes = minutes;
         self
+    }
+
+    /// Keep local health and logs but exclude this task from remote synchronization and pings.
+    #[must_use]
+    pub const fn monitor_at_oh_dear(mut self, enabled: bool) -> Self {
+        self.monitor_at_oh_dear = enabled;
+        self
+    }
+
+    /// Persist process output from the native task's configured output file. Disabled by default.
+    /// Configure `send_output_to` on the native task; callbacks and queued jobs have no output file.
+    /// Append-mode files include earlier output. Do not capture sensitive or unbounded output.
+    #[must_use]
+    pub const fn store_output(mut self, enabled: bool) -> Self {
+        self.store_output = enabled;
+        self
+    }
+
+    /// Stable name, also available to custom storage implementations.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The local cron expression, before any timezone carrier is applied.
+    #[must_use]
+    pub fn expression(&self) -> &str {
+        &self.expression
+    }
+
+    /// The configured IANA timezone.
+    #[must_use]
+    pub fn timezone_name(&self) -> &str {
+        &self.timezone
+    }
+
+    /// Completion grace in elapsed minutes.
+    #[must_use]
+    pub const fn grace_time_in_minutes(&self) -> u32 {
+        self.grace_minutes
     }
 
     /// Interpret the expression in an IANA timezone instead of UTC.
@@ -165,6 +213,9 @@ pub struct ScheduleMonitor {
     send_starting_ping: bool,
     tasks_table: String,
     logs_table: String,
+    store: Arc<dyn MonitorStore>,
+    oh_dear: Option<OhDear>,
+    ping_job: Option<jobs::PingJobFactory>,
 }
 
 impl ScheduleMonitor {
@@ -182,6 +233,9 @@ impl ScheduleMonitor {
             send_starting_ping: false,
             tasks_table: "monitored_scheduled_tasks".into(),
             logs_table: "monitored_scheduled_task_log_items".into(),
+            store: Arc::new(DatabaseStore),
+            oh_dear: None,
+            ping_job: None,
         })
     }
 
@@ -216,7 +270,44 @@ impl ScheduleMonitor {
     /// Create this monitor's tables on the default framework database, once per migration.
     /// Existing tables must contain the native monitor columns. No tables are converted or dropped.
     pub async fn migrate(&self) -> laravel::Result<()> {
-        storage::migrate(self).await
+        self.store.migrate(self).await
+    }
+
+    /// Select application-owned task/log persistence. Configure before cloning or installation.
+    #[must_use]
+    pub fn store(mut self, store: impl MonitorStore) -> Self {
+        self.store = Arc::new(store);
+        self
+    }
+
+    /// Read all local definitions, including tasks excluded from remote monitoring.
+    pub fn definitions(&self) -> impl Iterator<Item = &MonitoredTask> {
+        self.tasks.values()
+    }
+
+    /// Register an Oh Dear client for explicit commands and queued delivery. Sends nothing.
+    #[must_use]
+    pub fn oh_dear(mut self, client: OhDear) -> Self {
+        self.oh_dear = Some(client);
+        self
+    }
+
+    /// Explicitly enable automatic native jobs for newly persisted pending pings.
+    /// Select a non-sync queue connection to keep network delivery outside the scheduler.
+    #[must_use]
+    pub fn queue_pings(self) -> Self {
+        self.ping_job(|log_id| PingOhDearJob { log_id })
+    }
+
+    /// Replace the native ping job type. The factory receives the persisted log identifier.
+    /// Your job controls its own native options and should call `OhDear::ping` to deliver it.
+    #[must_use]
+    pub fn ping_job<J: laravel::queue::Job>(
+        mut self,
+        factory: impl Fn(i64) -> J + Send + Sync + 'static,
+    ) -> Self {
+        self.ping_job = Some(jobs::PingJobFactory::new(factory));
+        self
     }
 
     /// Include starting pings in the durable Oh Dear outbox. Delivery is always explicit.
@@ -248,22 +339,9 @@ impl ScheduleMonitor {
     /// Migrate the database and run `schedule-monitor:sync` before the first `schedule:run`.
     /// Unregistered native tasks are ignored. Queued jobs measure dispatch, not worker completion.
     pub fn install(self, builder: ApplicationBuilder) -> ApplicationBuilder {
-        builder
-            .with_services(move |services| {
-                services.instance(self);
-            })
-            .with_events(|events, _| {
-                events.listen(starting);
-                events.listen(finished);
-                events.listen(failed);
-                events.listen(skipped);
-            })
-            .with_commands(|commands, _| {
-                commands.add::<commands::Sync>();
-                commands.add::<commands::List>();
-                commands.add::<commands::Verify>();
-                commands.add::<commands::Prune>();
-            })
+        builder.with_providers(move |providers| {
+            providers.add(service_provider(self));
+        })
     }
 
     fn definition(&self, task: &TaskInfo) -> laravel::Result<Option<&MonitoredTask>> {
@@ -283,7 +361,7 @@ impl ScheduleMonitor {
     /// Upsert local definitions, preserving health history. Optionally remove obsolete tasks/logs.
     /// This never calls Oh Dear. An empty registry with `keep_old = false` removes all local tasks.
     pub async fn sync(&self, keep_old: bool) -> laravel::Result<()> {
-        storage::sync(self, keep_old).await
+        self.store.sync(self, keep_old).await
     }
 
     /// Read persisted task health at an explicit instant. The grace boundary itself is not late.
@@ -295,7 +373,7 @@ impl ScheduleMonitor {
         now: laravel::time::Timestamp,
     ) -> laravel::Result<Vec<TaskStatus>> {
         let mut statuses = Vec::new();
-        let states = storage::tasks(self).await?;
+        let states = self.tasks().await?;
         for name in self.tasks.keys() {
             if !states.iter().any(|state| &state.name == name) {
                 return Err(RegistrationError::UnknownTask(format!(
@@ -333,17 +411,17 @@ impl ScheduleMonitor {
     /// Delete logs strictly older than `retention_days`, retaining task health and pending pings.
     /// The default pruning command keeps 30 days. All timestamps use the application's clock.
     pub async fn prune(&self, retention_days: u32) -> laravel::Result<u64> {
-        storage::prune(self, retention_days).await
+        self.store.prune(self, retention_days).await
     }
 
     /// Read persistent logs in insertion order, including skipped runs and runtime milliseconds.
     pub async fn logs(&self, name: &str) -> laravel::Result<Vec<LogItem>> {
-        storage::logs(self, name).await
+        self.store.logs(self, name).await
     }
 
     /// Read synchronized local task definitions and their persisted health timestamps.
     pub async fn tasks(&self) -> laravel::Result<Vec<TaskState>> {
-        storage::tasks(self).await
+        self.store.tasks(self).await
     }
 }
 
@@ -372,87 +450,6 @@ pub struct TaskStatus {
     pub next_due_at: i64,
     /// That run's due time plus its grace period.
     pub deadline_at: i64,
-}
-
-async fn starting(
-    event: Event<ScheduledTaskStarting>,
-    monitor: Inject<ScheduleMonitor>,
-) -> laravel::Result<()> {
-    if monitor.definition(&event.task)?.is_some() {
-        storage::record(
-            &monitor,
-            &event.task.name,
-            "starting",
-            None,
-            None,
-            None,
-            monitor.send_starting_ping,
-        )
-        .await?;
-    }
-    Ok(())
-}
-
-async fn finished(
-    event: Event<ScheduledTaskFinished>,
-    monitor: Inject<ScheduleMonitor>,
-) -> laravel::Result<()> {
-    // Failed tasks also emit ScheduledTaskFailed, including failures before a start event.
-    if monitor.definition(&event.result.task)?.is_some() && event.result.succeeded() {
-        storage::record(
-            &monitor,
-            &event.result.task.name,
-            "finished",
-            Some(event.result.duration.as_millis() as i64),
-            event.result.exit_code,
-            None,
-            true,
-        )
-        .await?;
-    }
-    Ok(())
-}
-
-async fn failed(
-    event: Event<ScheduledTaskFailed>,
-    monitor: Inject<ScheduleMonitor>,
-) -> laravel::Result<()> {
-    if monitor.definition(&event.result.task)?.is_some() {
-        let message = event.result.error.as_ref().map(ToString::to_string);
-        storage::record(
-            &monitor,
-            &event.result.task.name,
-            "failed",
-            Some(event.result.duration.as_millis() as i64),
-            event.result.exit_code,
-            message.as_deref(),
-            true,
-        )
-        .await?;
-    }
-    Ok(())
-}
-
-async fn skipped(
-    event: Event<ScheduledTaskSkipped>,
-    monitor: Inject<ScheduleMonitor>,
-) -> laravel::Result<()> {
-    if let Some(definition) = monitor.definition(&event.task)?
-        && (definition.timezone == "UTC" || definition.is_due(storage::now_ms())?)
-    {
-        // Carrier minutes outside the local cron are not missed or skipped occurrences.
-        storage::record(
-            &monitor,
-            &event.task.name,
-            "skipped",
-            None,
-            None,
-            None,
-            false,
-        )
-        .await?;
-    }
-    Ok(())
 }
 
 #[cfg(doctest)]

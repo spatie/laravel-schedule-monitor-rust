@@ -1,6 +1,6 @@
 use laravel::db::{self, col, values};
 
-use crate::ScheduleMonitor;
+use crate::{NewLog, ScheduleMonitor};
 
 pub(crate) async fn migrate(monitor: &ScheduleMonitor) -> laravel::Result<()> {
     let connection = db::default_connection()?;
@@ -67,6 +67,8 @@ pub(crate) async fn migrate(monitor: &ScheduleMonitor) -> laravel::Result<()> {
                 table.string("last_result").nullable();
                 table.boolean("running").default(false);
                 table.text("ping_url").nullable();
+                table.big_integer("registered_on_oh_dear_at").nullable();
+                table.big_integer("last_pinged_at").nullable();
             })
             .await?;
     }
@@ -86,6 +88,34 @@ pub(crate) async fn migrate(monitor: &ScheduleMonitor) -> laravel::Result<()> {
                 table.integer("exit_code").nullable();
                 table.text("failure_message").nullable();
                 table.boolean("ping_pending");
+                table.text("output").nullable();
+            })
+            .await?;
+    }
+    // Only a preflighted native schema may receive additive package upgrades.
+    for column in ["registered_on_oh_dear_at", "last_pinged_at"] {
+        if !connection
+            .schema()
+            .has_column(monitor.tasks_table.as_str(), column)
+            .await?
+        {
+            connection
+                .schema()
+                .alter(monitor.tasks_table.as_str(), |table| {
+                    table.big_integer(column).nullable();
+                })
+                .await?;
+        }
+    }
+    if !connection
+        .schema()
+        .has_column(monitor.logs_table.as_str(), "output")
+        .await?
+    {
+        connection
+            .schema()
+            .alter(monitor.logs_table.as_str(), |table| {
+                table.text("output").nullable();
             })
             .await?;
     }
@@ -119,6 +149,10 @@ pub struct TaskState {
     pub last_result: Option<String>,
     /// A start has been observed without a later completion, regardless of timestamp precision.
     pub running: bool,
+    /// Successful remote registration time, in UTC epoch milliseconds.
+    pub registered_on_oh_dear_at: Option<i64>,
+    /// Most recent acknowledged successful ping, in UTC epoch milliseconds.
+    pub last_pinged_at: Option<i64>,
 }
 
 /// One real scheduler event. Failed executions have a single failed terminal log.
@@ -140,6 +174,8 @@ pub struct LogItem {
     pub failure_message: Option<String>,
     /// Waiting for explicitly requested Oh Dear delivery.
     pub ping_pending: bool,
+    /// Opt-in process output. Callbacks and queued jobs have no captured process output.
+    pub output: Option<String>,
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -153,6 +189,9 @@ pub(crate) async fn sync(monitor: &ScheduleMonitor, keep_old: bool) -> laravel::
         for task in monitor.tasks.values() {
             let row = values! { name: task.name.clone(), cron_expression: task.expression.clone(), timezone: task.timezone.clone(), grace_minutes: i64::from(task.grace_minutes), registered_at: minute };
             db::table(monitor.tasks_table.as_str()).upsert(row, ["name"], ["cron_expression", "timezone", "grace_minutes"]).await?;
+            if !task.monitor_at_oh_dear {
+                set_ping_url(monitor, &task.name, None).await?;
+            }
         }
         if !keep_old {
             for old in tasks(monitor).await? {
@@ -181,50 +220,44 @@ pub(crate) async fn logs(monitor: &ScheduleMonitor, name: &str) -> laravel::Resu
         .await
 }
 
-pub(crate) async fn record(
-    monitor: &ScheduleMonitor,
-    name: &str,
-    kind: &str,
-    runtime_ms: Option<i64>,
-    exit_code: Option<i32>,
-    message: Option<&str>,
-    ping: bool,
-) -> laravel::Result<()> {
+pub(crate) async fn record(monitor: &ScheduleMonitor, log: NewLog<'_>) -> laravel::Result<i64> {
     db::transaction(async |_| {
         let now = now_ms();
-        let task = db::table(monitor.tasks_table.as_str()).filter(col("name").eq(name));
+        let task = db::table(monitor.tasks_table.as_str()).filter(col("name").eq(log.task_name));
         let ping_url: Option<Option<String>> = task.select(["ping_url"]).first().await?;
         let Some(ping_url) = ping_url else {
             return Err(crate::RegistrationError::UnknownTask(format!(
-                "{name}: run schedule-monitor:sync first"
+                "{}: run schedule-monitor:sync first",
+                log.task_name
             ))
             .into());
         };
-        db::table(monitor.logs_table.as_str()).insert(values! {
-            task_name: name, kind: kind, created_at: now, runtime_ms: runtime_ms,
-            exit_code: exit_code, failure_message: message, ping_pending: ping && ping_url.is_some()
-        }).await?;
-        let column = match kind {
+        let id = db::table(monitor.logs_table.as_str()).insert_get_id(values! {
+            task_name: log.task_name, kind: log.kind, created_at: now, runtime_ms: log.runtime_ms,
+            exit_code: log.exit_code, failure_message: log.failure_message,
+            output: log.output, ping_pending: log.ping && ping_url.is_some()
+        }, "id").await?;
+        let column = match log.kind {
             "starting" => "last_started_at",
             "finished" => "last_finished_at",
             "failed" => "last_failed_at",
             _ => "last_skipped_at",
         };
         let mut updates = db::Values::new().set(column, now);
-        if kind == "starting" {
+        if log.kind == "starting" {
             updates = updates.set("running", true);
         }
-        if matches!(kind, "finished" | "failed") {
+        if matches!(log.kind, "finished" | "failed") {
             updates = updates
                 .set("last_completed_at", now)
-                .set("last_result", kind)
+                .set("last_result", log.kind)
                 .set("running", false);
         }
         db::table(monitor.tasks_table.as_str())
-            .filter(col("name").eq(name))
+            .filter(col("name").eq(log.task_name))
             .update(updates)
             .await?;
-        Ok(())
+        Ok(id)
     })
     .await
 }
@@ -235,4 +268,74 @@ pub(crate) async fn prune(monitor: &ScheduleMonitor, days: u32) -> laravel::Resu
         .filter(col("created_at").lt(cutoff) & col("ping_pending").eq(false))
         .delete()
         .await
+}
+
+pub(crate) async fn set_ping_url(
+    monitor: &ScheduleMonitor,
+    name: &str,
+    url: Option<&str>,
+) -> laravel::Result<()> {
+    db::transaction(async |_| {
+        let task = db::table(monitor.tasks_table.as_str()).filter(col("name").eq(name));
+        if !task.exists().await? {
+            return Err(
+                crate::RegistrationError::UnknownTask(format!("{name}: sync first")).into(),
+            );
+        }
+        task.update(values! { ping_url: url, registered_on_oh_dear_at: url.map(|_| now_ms()) })
+            .await?;
+        if url.is_none() {
+            db::table(monitor.logs_table.as_str())
+                .filter(col("task_name").eq(name))
+                .update(values! { ping_pending: false })
+                .await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+pub(crate) async fn pending_pings(
+    monitor: &ScheduleMonitor,
+    limit: u32,
+    id: Option<i64>,
+) -> laravel::Result<Vec<LogItem>> {
+    let mut query = db::table(monitor.logs_table.as_str()).filter(col("ping_pending").eq(true));
+    if let Some(id) = id {
+        query = query.filter(col("id").eq(id));
+    }
+    query.order_by("id").limit(u64::from(limit)).get().await
+}
+
+pub(crate) async fn ping_url(
+    monitor: &ScheduleMonitor,
+    name: &str,
+) -> laravel::Result<Option<String>> {
+    let url: Option<Option<String>> = db::table(monitor.tasks_table.as_str())
+        .filter(col("name").eq(name))
+        .select(["ping_url"])
+        .first()
+        .await?;
+    Ok(url.flatten())
+}
+
+pub(crate) async fn acknowledge_ping(
+    monitor: &ScheduleMonitor,
+    log: &LogItem,
+    delivered: bool,
+) -> laravel::Result<()> {
+    db::transaction(async |_| {
+        db::table(monitor.logs_table.as_str())
+            .filter(col("id").eq(log.id))
+            .update(values! { ping_pending: false })
+            .await?;
+        if delivered {
+            db::table(monitor.tasks_table.as_str())
+                .filter(col("name").eq(log.task_name.clone()))
+                .update(values! { last_pinged_at: now_ms() })
+                .await?;
+        }
+        Ok(())
+    })
+    .await
 }

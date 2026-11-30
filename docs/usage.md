@@ -49,13 +49,13 @@ app.scope(async || {
 # }).unwrap();
 ```
 
-Select the application's normal MySQL or Postgres connection in production; the in-memory database above is only an executable example. Use `monitor.migrate()` from a migration, not on every web request. It creates missing tables without converting or dropping existing ones. Migration rejects tables missing native monitor columns.
+Select the application's normal MySQL or Postgres connection in production; the in-memory database above is only an executable example. Use `monitor.migrate()` from a migration, not on every web request. It creates missing tables and adds nullable package columns to an existing native schema. Migration preflights both tables before making changes and rejects tables missing the native base columns. It does not convert or drop another application's tables.
 
 ## Table names
 
 The defaults are `monitored_scheduled_tasks` and `monitored_scheduled_task_log_items`. If another schema already owns those tables, select unused names with `.table_names(tasks, logs)?` as above. Names must be distinct ignoring case, contain only ASCII letters, digits or underscores, start with a letter or underscore, and be at most 46 bytes long. The length limit leaves room for native index-name suffixes. Qualified database/schema names are not accepted; the package uses the application's default connection.
 
-Configure names before cloning or installing the monitor. Use that same configuration in migrations, commands and workers. Migration, sync, event listeners, reads, pruning and Oh Dear's outbox all use the selected names. Changing names does not move existing data. An application can leave its existing tables and rows untouched while storing new monitor state separately.
+Configure names before cloning or installing the monitor. Use that same configuration in migrations, commands and workers. Default migration, sync, event listeners, reads, pruning and Oh Dear's outbox all use the selected names. Changing names does not move existing data. An application can leave its existing tables and rows untouched while storing new monitor state separately. A custom `MonitorStore` owns its own model/table mapping; see [customization](customization.md).
 
 ## Native registration
 
@@ -64,6 +64,10 @@ Fully configure a `MonitoredTask`, clone it into the monitor, then call its infa
 For commands, replace `schedule.call(...)` with `schedule.command("command:name --option")`. The monitor observes real exit codes, exceptions and hook failures. Native jobs dispatched to a queue report dispatch success, not worker completion. A synchronous scheduled command that performs a crawl is monitored until it exits. There is no need to detach it to run alongside other tasks.
 
 Install once. Register every task you want monitored, using a unique name per schedule even when two schedules invoke the same command. Definitions alone do not schedule anything. Because the framework cannot enumerate tasks publicly, sync cannot prove that each definition was attached to a native task; an unattached definition eventually becomes late.
+
+`monitor.definitions()` iterates all registered local definitions. `monitor.cron_checks()` contains only remote-enabled tasks, so do not use it to register local schedules when some tasks have `.monitor_at_oh_dear(false)`.
+
+Local output storage is opt-in. Configure `.store_output(true)` on the definition and `.send_output_to(path)` on its native command or process. The monitor reads that file after success or failure. Default definitions store no output; callbacks and queued jobs have no process output file. Append-mode files include earlier runs, and captured output is not size-limited. Keep sensitive or unbounded output out of the monitor database.
 
 The cron expression is minute-resolution. The monitor follows the scheduler's union semantics when both day-of-month and day-of-week are restricted. Do not override the expression after registration. Event handling rejects native expression drift, but the framework does not include sub-minute repeat metadata or explicit-name identity in events.
 

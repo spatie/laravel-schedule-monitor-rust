@@ -47,7 +47,11 @@ jobs:
       - run: cargo test --locked --all-targets --all-features
       - run: cargo test --locked --doc --all-features
       - run: cargo doc --locked --no-deps --all-features
-      - run: cargo package --locked --allow-dirty
+      # Registry archives strip Git sources; verify against the same unpublished native package.
+      - run: >-
+          cargo package --locked --allow-dirty
+          --config 'patch.crates-io.spatie-laravel-package-tools.git="https://github.com/spatie/laravel-package-tools-rust"'
+          --config 'patch.crates-io.spatie-laravel-package-tools.rev="f5a00d0986f79b9270a9269739f67baa942b23e1"'
 
   msrv:
     name: MSRV / 1.99.0
