@@ -31,16 +31,17 @@ pub enum RegistrationError {
     /// The task is not in the monitor's definitions.
     #[error("unknown monitored task: {0}")]
     UnknownTask(String),
-    /// The native scheduler only supports UTC.
-    #[error("the scheduler supports UTC only, not {0}")]
+    /// The timezone is not available in the IANA timezone database.
+    #[error("unknown IANA timezone: {0}")]
     UnsupportedTimezone(String),
 }
 
-/// A named, minute-resolution UTC schedule, with a five-minute default grace period.
+/// A named, minute-resolution schedule, defaulting to UTC and five minutes of grace.
 #[derive(Clone, Debug)]
 pub struct MonitoredTask {
     name: String,
     expression: String,
+    timezone: String,
     grace_minutes: u32,
 }
 
@@ -65,6 +66,7 @@ impl MonitoredTask {
         let task = Self {
             name,
             expression,
+            timezone: "UTC".into(),
             grace_minutes: 5,
         };
         task.crontabs()?;
@@ -78,18 +80,39 @@ impl MonitoredTask {
         self
     }
 
-    /// Validate the timezone against the real scheduler's UTC-only contract.
-    pub fn timezone(self, timezone: &str) -> Result<Self, RegistrationError> {
-        if timezone != "UTC" {
-            return Err(RegistrationError::UnsupportedTimezone(timezone.to_owned()));
-        }
+    /// Interpret the expression in an IANA timezone instead of UTC.
+    ///
+    /// Nonexistent local minutes are skipped. Repeated local minutes are due at both real
+    /// instants. Registration installs a native predicate, not another scheduler.
+    pub fn timezone(mut self, timezone: &str) -> Result<Self, RegistrationError> {
+        cronexpr::jiff::tz::TimeZone::get(timezone)
+            .map_err(|_| RegistrationError::UnsupportedTimezone(timezone.to_owned()))?;
+        self.timezone = timezone.to_owned();
         Ok(self)
+    }
+
+    fn native_expression(&self) -> &str {
+        if self.timezone == "UTC" {
+            &self.expression
+        } else {
+            "* * * * *"
+        }
+    }
+
+    fn is_due(&self, timestamp_ms: i64) -> laravel::Result<bool> {
+        let timestamp = cronexpr::jiff::Timestamp::from_millisecond(timestamp_ms)?;
+        for cron in self.crontabs()? {
+            if cron.matches(timestamp)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn crontabs(&self) -> Result<Vec<cronexpr::Crontab>, RegistrationError> {
         let fields: Vec<_> = self.expression.split_whitespace().collect();
         let parse = |fields: &[&str]| {
-            cronexpr::parse_crontab(&format!("{} UTC", fields.join(" ")))
+            cronexpr::parse_crontab(&format!("{} {}", fields.join(" "), self.timezone))
                 .map_err(|_| RegistrationError::InvalidCron(self.expression.clone()))
         };
         // The framework uses union semantics when both day fields are restricted.
@@ -145,10 +168,11 @@ impl ScheduleMonitor {
         self
     }
 
-    /// Apply the registered name and cron to a real task. Add locks, arguments and hooks normally.
+    /// Apply the definition to a permanently registered native task. Add locks and hooks normally.
     ///
-    /// Do not override its cron/name afterwards or add sub-minute repeats. The event listener
-    /// rejects expression drift, but the framework does not expose repeat metadata in events.
+    /// UTC uses the native cron directly. Other zones use an every-minute native carrier with
+    /// a `when` predicate from the same zoned cron used for deadlines. Do not override its
+    /// cron/name afterwards or add sub-minute repeats. Native listing shows the carrier cron.
     pub fn register<'a>(
         &self,
         name: &str,
@@ -158,7 +182,15 @@ impl ScheduleMonitor {
             .tasks
             .get(name)
             .ok_or_else(|| RegistrationError::UnknownTask(name.to_owned()))?;
-        Ok(task.name(name).cron(&definition.expression))
+        task.name(name).cron(definition.native_expression());
+        if definition.timezone != "UTC" {
+            let definition = definition.clone();
+            task.when(move || {
+                let definition = definition.clone();
+                async move { definition.is_due(storage::now_ms()) }
+            });
+        }
+        Ok(task)
     }
 
     /// Install real scheduler listeners, injectable monitor state and local console commands.
@@ -188,7 +220,7 @@ impl ScheduleMonitor {
         let Some(definition) = self.tasks.get(&task.name) else {
             return Ok(None);
         };
-        if definition.expression != task.expression {
+        if definition.native_expression() != task.expression {
             return Err(RegistrationError::InvalidCron(format!(
                 "{}: native expression differs from monitor",
                 task.name
@@ -352,7 +384,10 @@ async fn skipped(
     event: Event<ScheduledTaskSkipped>,
     monitor: Inject<ScheduleMonitor>,
 ) -> laravel::Result<()> {
-    if monitor.definition(&event.task)?.is_some() {
+    if let Some(definition) = monitor.definition(&event.task)?
+        && (definition.timezone == "UTC" || definition.is_due(storage::now_ms())?)
+    {
+        // Carrier minutes outside the local cron are not missed or skipped occurrences.
         storage::record(&event.task.name, "skipped", None, None, None, false).await?;
     }
     Ok(())

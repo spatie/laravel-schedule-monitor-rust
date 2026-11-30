@@ -52,9 +52,9 @@ pub async fn migrate() -> laravel::Result<()> {
 pub struct TaskState {
     /// Unique monitor name.
     pub name: String,
-    /// Native five-field cron expression.
+    /// Local five-field cron expression, not the native carrier expression.
     pub cron_expression: String,
-    /// Scheduler timezone, currently always UTC.
+    /// IANA timezone used for execution gating and completion deadlines.
     pub timezone: String,
     /// Allowed completion delay in minutes.
     pub grace_minutes: i64,
@@ -106,7 +106,7 @@ pub(crate) async fn sync(monitor: &ScheduleMonitor, keep_old: bool) -> laravel::
         let now = now_ms();
         let minute = now - now.rem_euclid(60_000);
         for task in monitor.tasks.values() {
-            let row = values! { name: task.name.clone(), cron_expression: task.expression.clone(), timezone: "UTC", grace_minutes: i64::from(task.grace_minutes), registered_at: minute };
+            let row = values! { name: task.name.clone(), cron_expression: task.expression.clone(), timezone: task.timezone.clone(), grace_minutes: i64::from(task.grace_minutes), registered_at: minute };
             db::table(TASKS).upsert(row, ["name"], ["cron_expression", "timezone", "grace_minutes"]).await?;
         }
         if !keep_old {

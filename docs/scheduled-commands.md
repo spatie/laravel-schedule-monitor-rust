@@ -28,9 +28,13 @@ let mut tasks = vec![
 if assets_on_object_storage {
     tasks.push(MonitoredTask::new("backup-assets", "30 3 * * *")?.grace_minutes(30));
 }
+let tasks = tasks.into_iter()
+    .map(|task| task.timezone("Europe/Brussels"))
+    .collect::<Result<Vec<_>, _>>()?;
 let monitor = ScheduleMonitor::new(tasks)?;
 # assert_eq!(monitor.cron_checks().len(), 10);
 # assert_eq!(monitor.cron_checks().iter().find(|task| task.name == "search-crawl").unwrap().grace_time_in_minutes, 45);
+# assert!(monitor.cron_checks().iter().all(|task| task.server_timezone == "Europe/Brussels"));
 # Ok(())
 # }
 ```
@@ -41,4 +45,4 @@ The Cloud search crawl uses a synchronous command such as `site-search:crawl --s
 
 Pruning monitor history is `schedule-monitor:prune --days 30`. If the application also prunes login attempts, compose both operations in its pruning command or register two native tasks. Do not assume the monitor registers an application's model-pruning implementation.
 
-Every expression above is UTC, matching the real framework's only supported scheduler timezone. A 02:00 UTC crawl runs at 03:00 Brussels time in winter and 04:00 in summer. Preserving a fixed Brussels wall time needs a framework timezone feature; the monitor does not add a second scheduler to work around it. These are schedule-registration examples, not evidence of a configured production timezone.
+Every expression above is Brussels wall time. The Monday `02:00` crawl is due at `01:00Z` in winter and `00:00Z` in summer, with 45 elapsed minutes of grace on Cloud. Keep native tasks registered once; the monitor installs their execution gates and calculates deadlines from these same local definitions. See [timezone behavior](usage.md#timezones) for DST gap/fold rules and native scheduling limits. These examples run no application commands and activate no scheduler.

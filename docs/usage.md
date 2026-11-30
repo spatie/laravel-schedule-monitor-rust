@@ -3,7 +3,7 @@ title: Usage
 weight: 4
 ---
 
-Define the monitor once, then apply each definition to the corresponding native scheduler task. `register` sets both its stable name and its five-field cron expression. Add arguments, locks and completion hooks through the native task API.
+Define the monitor once, then apply each definition to the corresponding native scheduler task. `register` sets its stable name and execution schedule. Add arguments, locks and completion hooks through the native task API.
 
 This example runs a harmless callback through the real scheduler and checks the persisted history:
 
@@ -15,7 +15,9 @@ use spatie_schedule_monitor::{MonitoredTask, ScheduleMonitor, migrate};
 
 # laravel::testing::__run(async {
 let monitor = ScheduleMonitor::new([
-    MonitoredTask::new("cleanup", "0 2 * * 1")?.grace_minutes(45),
+    MonitoredTask::new("cleanup", "0 2 * * 1")?
+        .timezone("Europe/Brussels")?
+        .grace_minutes(45),
 ])?;
 let registration = monitor.clone();
 let builder = Application::configure()
@@ -32,7 +34,7 @@ let builder = Application::configure()
             .without_overlapping();
     });
 let app = monitor.clone().install(builder).create();
-app.travel_to("2026-11-30T02:00:00Z".parse::<laravel::time::Timestamp>()?);
+app.travel_to("2026-11-30T01:00:00Z".parse::<laravel::time::Timestamp>()?);
 
 app.scope(async || migrate().await).await?;
 app.command("schedule-monitor:sync").await.assert_successful();
@@ -55,4 +57,16 @@ For commands, replace `schedule.call(...)` with `schedule.command("command:name 
 
 Install once. Register every task you want monitored, using a unique name per schedule even when two schedules invoke the same command. Definitions alone do not schedule anything. Because the framework cannot enumerate tasks publicly, sync cannot prove that each definition was attached to a native task; an unattached definition eventually becomes late.
 
-The cron expression is minute-resolution and UTC. The monitor follows the scheduler's union semantics when both day-of-month and day-of-week are restricted. Do not override the expression after registration. Event handling rejects expression drift, but the framework does not include sub-minute repeat metadata or explicit-name identity in events.
+The cron expression is minute-resolution. The monitor follows the scheduler's union semantics when both day-of-month and day-of-week are restricted. Do not override the expression after registration. Event handling rejects native expression drift, but the framework does not include sub-minute repeat metadata or explicit-name identity in events.
+
+## Timezones
+
+UTC is the default. `.timezone("Europe/Brussels")?` interprets the cron fields as Brussels wall time. Invalid or unavailable IANA names return `RegistrationError::UnsupportedTimezone`. All persisted event instants and deadline values remain UTC epoch milliseconds.
+
+The framework's cron scheduler is UTC-only. For a non-UTC definition, `register` keeps the native task registered at `* * * * *` and adds a native `when` predicate. That predicate and completion deadlines use the same zoned cron definition. Commands, callbacks and job dispatches retain their native hooks and locks. Carrier minutes outside the local cron produce no monitor logs, pings or expected completions. `schedule:list` shows the carrier cron; `monitor.tasks()` and `cron_checks()` contain the actual local expression and timezone.
+
+Register each task once, even when it is not due at application startup. Do not construct tasks conditionally by the current time or add an hourly predicate in the application. Put monitor registration before any custom predicates, and do not apply native UTC time windows to a local schedule unless that is intentional. The gate reads the application clock when native predicates are evaluated. The framework does not expose its invocation-minute snapshot to predicates, so do not delay these tasks behind a long `blocking()` task or slow predicates. A delayed invocation can miss a local minute; the monitor still expects it and reports it late.
+
+Nonexistent local minutes during a forward clock change are skipped, not shifted. Repeated local minutes during a backward change are due twice, once at each real instant. For Brussels in 2026, daily `02:30` has no occurrence on March 29 and has occurrences at `00:30Z` and `01:30Z` on October 25. A success at the first repeated occurrence leaves the second occurrence expected. Overlap locks still skip an occurrence if the preceding execution is running; a skipped occurrence does not count as success.
+
+Grace uses elapsed minutes, not wall-clock arithmetic. Daily midnight schedules have 23 or 25 elapsed hours between occurrences across Brussels DST changes. A missed daily or weekly deadline stays attached to its original due instant even when a later period passes. Keep the timezone database current on every scheduler and monitoring host so both resolve the same civil times.

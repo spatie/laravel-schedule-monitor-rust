@@ -8,19 +8,19 @@ use serde_json::json;
 use crate::ScheduleMonitor;
 use crate::storage::{self, LOGS, TASKS};
 
-/// A schedule definition sent to Oh Dear. UTC is explicit, not inherited from the server.
+/// A schedule definition sent to Oh Dear, including its explicit IANA timezone.
 #[derive(Clone, Debug, Serialize)]
 pub struct CronCheck {
     /// Stable monitor name.
     pub name: String,
     /// Always `cron`.
     pub r#type: &'static str,
-    /// Five-field UTC expression.
+    /// Five-field local expression.
     pub cron_expression: String,
     /// Completion grace in minutes.
     pub grace_time_in_minutes: u32,
-    /// Always UTC until the scheduler supports other timezones.
-    pub server_timezone: &'static str,
+    /// IANA timezone, defaulting to UTC.
+    pub server_timezone: String,
     /// Human-readable description.
     pub description: &'static str,
 }
@@ -36,7 +36,7 @@ impl ScheduleMonitor {
                 r#type: "cron",
                 cron_expression: task.expression.clone(),
                 grace_time_in_minutes: task.grace_minutes,
-                server_timezone: "UTC",
+                server_timezone: task.timezone.clone(),
                 description: "",
             })
             .collect()

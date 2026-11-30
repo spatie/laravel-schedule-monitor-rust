@@ -19,8 +19,10 @@ Requires Rust 1.99 or newer and `laravel-rust =0.1.0`. Use a path dependency fro
 
 ```toml
 [dependencies]
-spatie-schedule-monitor = { path = "../laravel-schedule-monitor-rust", default-features = false, features = ["database-mysql"] }
+spatie-laravel-schedule-monitor = { path = "../laravel-schedule-monitor-rust", default-features = false, features = ["database-mysql"] }
 ```
+
+The library import remains `spatie_schedule_monitor`.
 
 ## Usage
 
@@ -30,7 +32,9 @@ use laravel::schedule::Schedule;
 use spatie_schedule_monitor::{MonitoredTask, ScheduleMonitor};
 
 let monitor = ScheduleMonitor::new([
-    MonitoredTask::new("search-crawl", "0 2 * * 1")?.grace_minutes(45),
+    MonitoredTask::new("search-crawl", "0 2 * * 1")?
+        .timezone("Europe/Brussels")?
+        .grace_minutes(45),
 ])?;
 
 let mut schedule = Schedule::default();
@@ -43,12 +47,12 @@ monitor.register("search-crawl", schedule.command("site-search:crawl --sync"))?
 
 Call `monitor.clone().install(builder)` to register listeners and commands, and use `monitor.register` inside the application's `with_schedule` callback. Run `migrate()` in a database migration, then `schedule-monitor:sync` before the first scheduler invocation. See the [usage guide](docs/usage.md) for an executable application example.
 
-The scheduler runs UTC schedules and waits for concurrent tasks to finish. A Monday `02:00` task has a `02:45` completion deadline with the settings above. It becomes late strictly after that deadline. A failure stays failed until a later success, and skipping a run never counts as success.
+The scheduler waits for concurrent tasks to finish. The task above runs at Monday `02:00` Brussels time, with a deadline 45 elapsed minutes later. It becomes late strictly after that deadline. A failure stays failed until a later success, and skipping a run never counts as success.
 
 ## Operational boundaries
 
 - Registration is explicit because the framework has no public schedule enumeration API. Tasks absent from the registry are ignored. Do not change a registered task's name or frequency afterwards, or add sub-minute repeats.
-- UTC is the only scheduler timezone. `timezone("Europe/Brussels")` returns an error rather than promising a schedule the framework cannot run. UTC times correspond to different Brussels wall times across daylight-saving transitions.
+- UTC remains the default. For other IANA timezones, registration keeps a native every-minute task with a `when` predicate from the same local cron used for deadlines. No application predicates, fixed UTC shifts or second scheduler are needed. Missing local minutes are skipped; repeated local minutes run twice. See [timezone behavior](docs/usage.md#timezones).
 - Native commands measure execution; queued tasks measure dispatch only. Worker completion needs separate queue monitoring.
 - `schedule:run` must remain alive for a long-running command. A host that kills it early cannot be fixed with a monitor or a background flag. There is no detached-background completion event in this framework version.
 - Overlapping invocations of the same task have no framework run ID. Use `without_overlapping()` and a shared lock-capable cache across runners. Task state describes the latest observed events, not independently correlated overlapping runs.

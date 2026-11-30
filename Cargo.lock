@@ -3206,7 +3206,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "spatie-schedule-monitor"
+name = "spatie-laravel-schedule-monitor"
 version = "0.1.0"
 dependencies = [
  "cronexpr",

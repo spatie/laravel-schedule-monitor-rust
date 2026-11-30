@@ -1,5 +1,5 @@
 [package]
-name = "spatie-schedule-monitor"
+name = "spatie-laravel-schedule-monitor"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
@@ -12,6 +12,9 @@ readme = "README.md"
 keywords = ["spatie"]
 categories = ["development-tools"]
 include = ["/src/", "/tests/*.rs", "/build.rs", "/docs/", "/README.md", "/LICENSE.md", "/CHANGELOG.md", "/CONTRIBUTING.md", "/SECURITY.md", "/Cargo.lock"]
+
+[lib]
+name = "spatie_schedule_monitor"
 
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.1.0", default-features = false, features = ["database"] }

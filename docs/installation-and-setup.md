@@ -7,8 +7,10 @@ Requires Rust 1.99 or newer and the real `laravel-rust =0.1.0`. This private cra
 
 ```toml
 [dependencies]
-spatie-schedule-monitor = { path = "../laravel-schedule-monitor-rust", default-features = false, features = ["database-mysql"] }
+spatie-laravel-schedule-monitor = { path = "../laravel-schedule-monitor-rust", default-features = false, features = ["database-mysql"] }
 ```
+
+The library target remains `spatie_schedule_monitor`; Rust imports do not include `laravel`.
 
 Enable `database-mysql`, `database-postgres`, or `database-sqlite` to match the application. SQLite is enabled by default for local testing. The package uses the framework's default database connection, query builder, schema API, transaction context and application clock.
 

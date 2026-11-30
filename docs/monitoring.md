@@ -9,7 +9,7 @@ Monitoring begins at the UTC minute in which a definition is first synchronized.
 
 `statuses(timestamp)` takes an explicit instant. `schedule-monitor:verify` uses the application's current clock. This allows deterministic checks without waiting for a real cron tick. A fast success and failure can share a timestamp; the last persisted terminal event determines failure recovery.
 
-The native scheduler emits both finished and failed events for failed executions. The monitor logs failures only from the failed event, avoiding duplicate terminal logs. A constraint or lock failure can emit a failed event without a start. Skipped runs have their own log and do not satisfy completion deadlines.
+The native scheduler emits both finished and failed events for failed executions. The monitor logs failures only from the failed event, avoiding duplicate terminal logs. A constraint or lock failure can emit a failed event without a start. Skipped runs have their own log and do not satisfy completion deadlines. Non-UTC carrier minutes outside the local cron are not scheduled occurrences and create no monitor logs or deadlines. See [timezones](usage.md#timezones) for gap/fold behavior.
 
 `schedule-monitor:prune --days 30` retains the exact 30-day boundary and pending network pings. Health timestamps remain after log pruning. Expire pending pings by running the outbox consumer before pruning if it has been offline for a long time.
 
@@ -22,11 +22,13 @@ The native scheduler emits both finished and failed events for failed executions
 use spatie_schedule_monitor::{MonitoredTask, ScheduleMonitor};
 
 let monitor = ScheduleMonitor::new([
-    MonitoredTask::new("search-crawl", "0 2 * * 1")?.grace_minutes(45),
+    MonitoredTask::new("search-crawl", "0 2 * * 1")?
+        .timezone("Europe/Brussels")?
+        .grace_minutes(45),
 ])?;
 let checks = monitor.cron_checks();
 assert_eq!(checks[0].grace_time_in_minutes, 45);
-assert_eq!(checks[0].server_timezone, "UTC");
+assert_eq!(checks[0].server_timezone, "Europe/Brussels");
 # Ok(())
 # }
 ```
