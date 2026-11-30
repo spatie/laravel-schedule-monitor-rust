@@ -11,15 +11,14 @@ This example runs a harmless callback through the real scheduler and checks the 
 use laravel::{Application, config::Env};
 use laravel::config::database::ConnectionConfig;
 use laravel::testing::MakesConsoleRequests;
-use spatie_schedule_monitor::{MonitoredTask, ScheduleMonitor, migrate};
+use spatie_schedule_monitor::{MonitoredTask, ScheduleMonitor};
 
 # laravel::testing::__run(async {
-let monitor = ScheduleMonitor::new([
-    MonitoredTask::new("cleanup", "0 2 * * 1")?
-        .timezone("Europe/Brussels")?
-        .grace_minutes(45),
-])?;
-let registration = monitor.clone();
+let cleanup = MonitoredTask::new("cleanup", "0 2 * * 1")?
+    .timezone("Europe/Brussels")?
+    .grace_minutes(45);
+let monitor = ScheduleMonitor::new([cleanup.clone()])?
+    .table_names("app_scheduled_tasks", "app_scheduled_task_logs")?;
 let builder = Application::configure()
     .replace_env(Env::default())
     .with_config(|config, _| {
@@ -29,14 +28,13 @@ let builder = Application::configure()
         config.database.add_connection("monitor", connection);
     })
     .with_schedule(move |schedule, _| {
-        registration.register("cleanup", schedule.call(|| async {}))
-            .expect("cleanup is registered")
+        cleanup.register(schedule.call(|| async {}))
             .without_overlapping();
     });
 let app = monitor.clone().install(builder).create();
 app.travel_to("2026-11-30T01:00:00Z".parse::<laravel::time::Timestamp>()?);
 
-app.scope(async || migrate().await).await?;
+app.scope(async || monitor.migrate().await).await?;
 app.command("schedule-monitor:sync").await.assert_successful();
 app.command("schedule:run").await.assert_successful();
 
@@ -51,7 +49,17 @@ app.scope(async || {
 # }).unwrap();
 ```
 
-Select the application's normal MySQL or Postgres connection in production; the in-memory database above is only an executable example. Use `migrate()` from a migration, not on every web request. It creates two new tables and leaves existing tables intact. An existing table from a different schema needs an explicit migration before use.
+Select the application's normal MySQL or Postgres connection in production; the in-memory database above is only an executable example. Use `monitor.migrate()` from a migration, not on every web request. It creates missing tables without converting or dropping existing ones. Migration rejects tables missing native monitor columns.
+
+## Table names
+
+The defaults are `monitored_scheduled_tasks` and `monitored_scheduled_task_log_items`. If another schema already owns those tables, select unused names with `.table_names(tasks, logs)?` as above. Names must be distinct ignoring case, contain only ASCII letters, digits or underscores, start with a letter or underscore, and be at most 46 bytes long. The length limit leaves room for native index-name suffixes. Qualified database/schema names are not accepted; the package uses the application's default connection.
+
+Configure names before cloning or installing the monitor. Use that same configuration in migrations, commands and workers. Migration, sync, event listeners, reads, pruning and Oh Dear's outbox all use the selected names. Changing names does not move existing data. An application can leave its existing tables and rows untouched while storing new monitor state separately.
+
+## Native registration
+
+Fully configure a `MonitoredTask`, clone it into the monitor, then call its infallible `register(task)` inside `with_schedule`. This avoids a fallible name lookup in a callback that cannot return `Result`. `monitor.register(name, task)?` remains available when a fallible lookup is useful; both use the same registration implementation. Keep cloned definitions identical to the ones installed on the monitor.
 
 For commands, replace `schedule.call(...)` with `schedule.command("command:name --option")`. The monitor observes real exit codes, exceptions and hook failures. Native jobs dispatched to a queue report dispatch success, not worker completion. A synchronous scheduled command that performs a crawl is monitored until it exits. There is no need to detach it to run alongside other tasks.
 

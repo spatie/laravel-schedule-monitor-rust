@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::ScheduleMonitor;
-use crate::storage::{self, LOGS, TASKS};
+use crate::storage;
 
 /// A schedule definition sent to Oh Dear, including its explicit IANA timezone.
 #[derive(Clone, Debug, Serialize)]
@@ -52,12 +52,12 @@ impl ScheduleMonitor {
             validate_url(url)?;
         }
         db::transaction(async |_| {
-            let updated = db::table(TASKS)
+            let updated = db::table(self.tasks_table.as_str())
                 .filter(col("name").eq(name))
                 .update(values! { ping_url: url })
                 .await?;
             if updated == 0
-                && !db::table(TASKS)
+                && !db::table(self.tasks_table.as_str())
                     .filter(col("name").eq(name))
                     .exists()
                     .await?
@@ -67,7 +67,7 @@ impl ScheduleMonitor {
                 );
             }
             if url.is_none() {
-                db::table(LOGS)
+                db::table(self.logs_table.as_str())
                     .filter(col("task_name").eq(name))
                     .update(values! { ping_pending: false })
                     .await?;
@@ -184,8 +184,12 @@ impl OhDear {
     /// A failed HTTP call returns an error and retains that ping for the next invocation.
     /// Successful delivery is at-least-once: a crash before the local acknowledgement may resend.
     /// Run separately from scheduled work; the scheduler never waits for network delivery.
-    pub async fn flush_pings(&self, limit: u32) -> laravel::Result<PingReport> {
-        let pending: Vec<storage::LogItem> = db::table(LOGS)
+    pub async fn flush_pings(
+        &self,
+        monitor: &ScheduleMonitor,
+        limit: u32,
+    ) -> laravel::Result<PingReport> {
+        let pending: Vec<storage::LogItem> = db::table(monitor.logs_table.as_str())
             .filter(col("ping_pending").eq(true))
             .order_by("id")
             .limit(u64::from(limit))
@@ -194,14 +198,14 @@ impl OhDear {
         let mut report = PingReport::default();
         for log in pending {
             if log.created_at < storage::now_ms() - 600_000 {
-                db::table(LOGS)
+                db::table(monitor.logs_table.as_str())
                     .filter(col("id").eq(log.id))
                     .update(values! { ping_pending: false })
                     .await?;
                 report.expired += 1;
                 continue;
             }
-            let url: Option<Option<String>> = db::table(TASKS)
+            let url: Option<Option<String>> = db::table(monitor.tasks_table.as_str())
                 .filter(col("name").eq(log.task_name.clone()))
                 .select(["ping_url"])
                 .first()
@@ -224,7 +228,7 @@ impl OhDear {
                 .map_err(reqwest::Error::without_url)?
                 .error_for_status()
                 .map_err(reqwest::Error::without_url)?;
-            db::table(LOGS)
+            db::table(monitor.logs_table.as_str())
                 .filter(col("id").eq(log.id))
                 .update(values! { ping_pending: false })
                 .await?;

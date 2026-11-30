@@ -67,6 +67,32 @@ jobs:
       - run: cargo +1.99.0 test --locked --all-targets --all-features
       - run: cargo +1.99.0 test --locked --doc --all-features
 
+  mysql:
+    name: MySQL / 8.4 source schema isolation
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: fixture-only
+          MYSQL_DATABASE: schedule_monitor_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h localhost -pfixture-only"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Preserve original tables through native scheduler operations
+        env:
+          SCHEDULE_MONITOR_TEST_DATABASE_URL: mysql://root:fixture-only@127.0.0.1:3306/schedule_monitor_test
+        run: cargo test --locked --all-features --test scheduler isolated_mysql_storage_preserves_original_source_ddl_and_rows -- --ignored --exact
+
   audit:
     name: Security audit
     runs-on: ubuntu-latest

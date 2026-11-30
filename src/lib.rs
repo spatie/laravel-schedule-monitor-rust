@@ -17,7 +17,7 @@ use laravel::schedule::{Task, TaskInfo};
 use serde::Serialize;
 
 pub use oh_dear::{CronCheck, OhDear, PingReport};
-pub use storage::{LogItem, TaskState, migrate};
+pub use storage::{LogItem, TaskState};
 
 /// Invalid monitor registration. Database and listener operations use `laravel::Result`.
 #[derive(Debug, thiserror::Error)]
@@ -34,6 +34,9 @@ pub enum RegistrationError {
     /// The timezone is not available in the IANA timezone database.
     #[error("unknown IANA timezone: {0}")]
     UnsupportedTimezone(String),
+    /// Table names must be distinct, unqualified ASCII SQL identifiers of at most 46 bytes.
+    #[error("invalid or duplicate monitor table name: {0}")]
+    InvalidTableName(String),
 }
 
 /// A named, minute-resolution schedule, defaulting to UTC and five minutes of grace.
@@ -91,6 +94,23 @@ impl MonitoredTask {
         Ok(self)
     }
 
+    /// Attach this validated definition to a native task without a fallible name lookup.
+    ///
+    /// Clone the same definition into [`ScheduleMonitor::new`] to persist its events. Configure
+    /// it fully before cloning. As with [`ScheduleMonitor::register`], keep its name and cron
+    /// unchanged afterwards; add native arguments, hooks and overlap locks normally.
+    pub fn register<'a>(&self, task: &'a mut Task) -> &'a mut Task {
+        task.name(&self.name).cron(self.native_expression());
+        if self.timezone != "UTC" {
+            let definition = self.clone();
+            task.when(move || {
+                let definition = definition.clone();
+                async move { definition.is_due(storage::now_ms()) }
+            });
+        }
+        task
+    }
+
     fn native_expression(&self) -> &str {
         if self.timezone == "UTC" {
             &self.expression
@@ -143,6 +163,8 @@ impl MonitoredTask {
 pub struct ScheduleMonitor {
     tasks: Arc<BTreeMap<String, MonitoredTask>>,
     send_starting_ping: bool,
+    tasks_table: String,
+    logs_table: String,
 }
 
 impl ScheduleMonitor {
@@ -158,7 +180,43 @@ impl ScheduleMonitor {
         Ok(Self {
             tasks: Arc::new(definitions),
             send_starting_ping: false,
+            tasks_table: "monitored_scheduled_tasks".into(),
+            logs_table: "monitored_scheduled_task_log_items".into(),
         })
+    }
+
+    /// Select the tables used by migration and every storage operation on this monitor.
+    ///
+    /// Defaults to `monitored_scheduled_tasks` and `monitored_scheduled_task_log_items`.
+    /// Choose separate names if those tables already belong to another schema. Names must
+    /// be distinct ignoring case, start with an ASCII letter or underscore, and contain only
+    /// ASCII letters, digits or underscores, with at most 46 bytes to leave room for native
+    /// index-name suffixes. Configure before cloning or installing; changing names does not
+    /// move existing data.
+    pub fn table_names(mut self, tasks: &str, logs: &str) -> Result<Self, RegistrationError> {
+        for name in [tasks, logs] {
+            if name.is_empty()
+                || name.len() > 46
+                || name.as_bytes()[0].is_ascii_digit()
+                || !name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            {
+                return Err(RegistrationError::InvalidTableName(name.to_owned()));
+            }
+        }
+        if tasks.eq_ignore_ascii_case(logs) {
+            return Err(RegistrationError::InvalidTableName(logs.to_owned()));
+        }
+        self.tasks_table = tasks.to_owned();
+        self.logs_table = logs.to_owned();
+        Ok(self)
+    }
+
+    /// Create this monitor's tables on the default framework database, once per migration.
+    /// Existing tables must contain the native monitor columns. No tables are converted or dropped.
+    pub async fn migrate(&self) -> laravel::Result<()> {
+        storage::migrate(self).await
     }
 
     /// Include starting pings in the durable Oh Dear outbox. Delivery is always explicit.
@@ -182,15 +240,7 @@ impl ScheduleMonitor {
             .tasks
             .get(name)
             .ok_or_else(|| RegistrationError::UnknownTask(name.to_owned()))?;
-        task.name(name).cron(definition.native_expression());
-        if definition.timezone != "UTC" {
-            let definition = definition.clone();
-            task.when(move || {
-                let definition = definition.clone();
-                async move { definition.is_due(storage::now_ms()) }
-            });
-        }
-        Ok(task)
+        Ok(definition.register(task))
     }
 
     /// Install real scheduler listeners, injectable monitor state and local console commands.
@@ -245,7 +295,7 @@ impl ScheduleMonitor {
         now: laravel::time::Timestamp,
     ) -> laravel::Result<Vec<TaskStatus>> {
         let mut statuses = Vec::new();
-        let states = storage::tasks().await?;
+        let states = storage::tasks(self).await?;
         for name in self.tasks.keys() {
             if !states.iter().any(|state| &state.name == name) {
                 return Err(RegistrationError::UnknownTask(format!(
@@ -283,17 +333,17 @@ impl ScheduleMonitor {
     /// Delete logs strictly older than `retention_days`, retaining task health and pending pings.
     /// The default pruning command keeps 30 days. All timestamps use the application's clock.
     pub async fn prune(&self, retention_days: u32) -> laravel::Result<u64> {
-        storage::prune(retention_days).await
+        storage::prune(self, retention_days).await
     }
 
     /// Read persistent logs in insertion order, including skipped runs and runtime milliseconds.
     pub async fn logs(&self, name: &str) -> laravel::Result<Vec<LogItem>> {
-        storage::logs(name).await
+        storage::logs(self, name).await
     }
 
     /// Read synchronized local task definitions and their persisted health timestamps.
     pub async fn tasks(&self) -> laravel::Result<Vec<TaskState>> {
-        storage::tasks().await
+        storage::tasks(self).await
     }
 }
 
@@ -330,6 +380,7 @@ async fn starting(
 ) -> laravel::Result<()> {
     if monitor.definition(&event.task)?.is_some() {
         storage::record(
+            &monitor,
             &event.task.name,
             "starting",
             None,
@@ -349,6 +400,7 @@ async fn finished(
     // Failed tasks also emit ScheduledTaskFailed, including failures before a start event.
     if monitor.definition(&event.result.task)?.is_some() && event.result.succeeded() {
         storage::record(
+            &monitor,
             &event.result.task.name,
             "finished",
             Some(event.result.duration.as_millis() as i64),
@@ -368,6 +420,7 @@ async fn failed(
     if monitor.definition(&event.result.task)?.is_some() {
         let message = event.result.error.as_ref().map(ToString::to_string);
         storage::record(
+            &monitor,
             &event.result.task.name,
             "failed",
             Some(event.result.duration.as_millis() as i64),
@@ -388,7 +441,16 @@ async fn skipped(
         && (definition.timezone == "UTC" || definition.is_due(storage::now_ms())?)
     {
         // Carrier minutes outside the local cron are not missed or skipped occurrences.
-        storage::record(&event.task.name, "skipped", None, None, None, false).await?;
+        storage::record(
+            &monitor,
+            &event.task.name,
+            "skipped",
+            None,
+            None,
+            None,
+            false,
+        )
+        .await?;
     }
     Ok(())
 }

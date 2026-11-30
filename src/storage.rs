@@ -2,17 +2,58 @@ use laravel::db::{self, col, values};
 
 use crate::ScheduleMonitor;
 
-pub(crate) const TASKS: &str = "monitored_scheduled_tasks";
-pub(crate) const LOGS: &str = "monitored_scheduled_task_log_items";
-
-/// Create monitor tables on the default framework database. Run once in an application migration.
-/// Existing tables are left intact; this does not migrate an existing schema from another system.
-pub async fn migrate() -> laravel::Result<()> {
+pub(crate) async fn migrate(monitor: &ScheduleMonitor) -> laravel::Result<()> {
     let connection = db::default_connection()?;
-    if !connection.schema().has_table(TASKS).await? {
+    // Check both before creating either: a conflicting schema must not be silently adopted.
+    for (name, columns) in [
+        (
+            monitor.tasks_table.as_str(),
+            vec![
+                "name",
+                "cron_expression",
+                "timezone",
+                "grace_minutes",
+                "registered_at",
+                "last_started_at",
+                "last_finished_at",
+                "last_failed_at",
+                "last_completed_at",
+                "last_skipped_at",
+                "last_result",
+                "running",
+                "ping_url",
+            ],
+        ),
+        (
+            monitor.logs_table.as_str(),
+            vec![
+                "id",
+                "task_name",
+                "kind",
+                "created_at",
+                "runtime_ms",
+                "exit_code",
+                "failure_message",
+                "ping_pending",
+            ],
+        ),
+    ] {
+        if connection.schema().has_table(name).await?
+            && !connection.schema().has_columns(name, columns).await?
+        {
+            return Err(std::io::Error::other(format!(
+                "monitor table {name} has an incompatible schema; select separate table_names before migrate"
+            )).into());
+        }
+    }
+    if !connection
+        .schema()
+        .has_table(monitor.tasks_table.as_str())
+        .await?
+    {
         connection
             .schema()
-            .create(TASKS, |table| {
+            .create(monitor.tasks_table.as_str(), |table| {
                 table.string("name").primary();
                 table.string("cron_expression");
                 table.string("timezone");
@@ -29,10 +70,14 @@ pub async fn migrate() -> laravel::Result<()> {
             })
             .await?;
     }
-    if !connection.schema().has_table(LOGS).await? {
+    if !connection
+        .schema()
+        .has_table(monitor.logs_table.as_str())
+        .await?
+    {
         connection
             .schema()
-            .create(LOGS, |table| {
+            .create(monitor.logs_table.as_str(), |table| {
                 table.id();
                 table.string("task_name").index();
                 table.string("kind");
@@ -107,13 +152,13 @@ pub(crate) async fn sync(monitor: &ScheduleMonitor, keep_old: bool) -> laravel::
         let minute = now - now.rem_euclid(60_000);
         for task in monitor.tasks.values() {
             let row = values! { name: task.name.clone(), cron_expression: task.expression.clone(), timezone: task.timezone.clone(), grace_minutes: i64::from(task.grace_minutes), registered_at: minute };
-            db::table(TASKS).upsert(row, ["name"], ["cron_expression", "timezone", "grace_minutes"]).await?;
+            db::table(monitor.tasks_table.as_str()).upsert(row, ["name"], ["cron_expression", "timezone", "grace_minutes"]).await?;
         }
         if !keep_old {
-            for old in tasks().await? {
+            for old in tasks(monitor).await? {
                 if !monitor.tasks.contains_key(&old.name) {
-                    db::table(LOGS).filter(col("task_name").eq(old.name.clone())).delete().await?;
-                    db::table(TASKS).filter(col("name").eq(old.name)).delete().await?;
+                    db::table(monitor.logs_table.as_str()).filter(col("task_name").eq(old.name.clone())).delete().await?;
+                    db::table(monitor.tasks_table.as_str()).filter(col("name").eq(old.name)).delete().await?;
                 }
             }
         }
@@ -121,12 +166,15 @@ pub(crate) async fn sync(monitor: &ScheduleMonitor, keep_old: bool) -> laravel::
     }).await
 }
 
-pub(crate) async fn tasks() -> laravel::Result<Vec<TaskState>> {
-    db::table(TASKS).order_by("name").get().await
+pub(crate) async fn tasks(monitor: &ScheduleMonitor) -> laravel::Result<Vec<TaskState>> {
+    db::table(monitor.tasks_table.as_str())
+        .order_by("name")
+        .get()
+        .await
 }
 
-pub(crate) async fn logs(name: &str) -> laravel::Result<Vec<LogItem>> {
-    db::table(LOGS)
+pub(crate) async fn logs(monitor: &ScheduleMonitor, name: &str) -> laravel::Result<Vec<LogItem>> {
+    db::table(monitor.logs_table.as_str())
         .filter(col("task_name").eq(name))
         .order_by("id")
         .get()
@@ -134,6 +182,7 @@ pub(crate) async fn logs(name: &str) -> laravel::Result<Vec<LogItem>> {
 }
 
 pub(crate) async fn record(
+    monitor: &ScheduleMonitor,
     name: &str,
     kind: &str,
     runtime_ms: Option<i64>,
@@ -143,7 +192,7 @@ pub(crate) async fn record(
 ) -> laravel::Result<()> {
     db::transaction(async |_| {
         let now = now_ms();
-        let task = db::table(TASKS).filter(col("name").eq(name));
+        let task = db::table(monitor.tasks_table.as_str()).filter(col("name").eq(name));
         let ping_url: Option<Option<String>> = task.select(["ping_url"]).first().await?;
         let Some(ping_url) = ping_url else {
             return Err(crate::RegistrationError::UnknownTask(format!(
@@ -151,7 +200,7 @@ pub(crate) async fn record(
             ))
             .into());
         };
-        db::table(LOGS).insert(values! {
+        db::table(monitor.logs_table.as_str()).insert(values! {
             task_name: name, kind: kind, created_at: now, runtime_ms: runtime_ms,
             exit_code: exit_code, failure_message: message, ping_pending: ping && ping_url.is_some()
         }).await?;
@@ -171,7 +220,7 @@ pub(crate) async fn record(
                 .set("last_result", kind)
                 .set("running", false);
         }
-        db::table(TASKS)
+        db::table(monitor.tasks_table.as_str())
             .filter(col("name").eq(name))
             .update(updates)
             .await?;
@@ -180,9 +229,9 @@ pub(crate) async fn record(
     .await
 }
 
-pub(crate) async fn prune(days: u32) -> laravel::Result<u64> {
+pub(crate) async fn prune(monitor: &ScheduleMonitor, days: u32) -> laravel::Result<u64> {
     let cutoff = now_ms() - i64::from(days) * 86_400_000;
-    db::table(LOGS)
+    db::table(monitor.logs_table.as_str())
         .filter(col("created_at").lt(cutoff) & col("ping_pending").eq(false))
         .delete()
         .await

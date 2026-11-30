@@ -45,7 +45,7 @@ monitor.register("search-crawl", schedule.command("site-search:crawl --sync"))?
 # }
 ```
 
-Call `monitor.clone().install(builder)` to register listeners and commands, and use `monitor.register` inside the application's `with_schedule` callback. Run `migrate()` in a database migration, then `schedule-monitor:sync` before the first scheduler invocation. See the [usage guide](docs/usage.md) for an executable application example.
+Call `monitor.clone().install(builder)` to register listeners and commands. Inside `with_schedule`, call `register` on a validated `MonitoredTask` cloned into the monitor, or use the fallible `monitor.register` lookup. Run `monitor.migrate()` in a database migration, then `schedule-monitor:sync` before the first scheduler invocation. If another schema owns the default tables, choose unused names with `.table_names(tasks, logs)?` before cloning or installing. All storage operations share those names. See the [usage guide](docs/usage.md) for an executable application example.
 
 The scheduler waits for concurrent tasks to finish. The task above runs at Monday `02:00` Brussels time, with a deadline 45 elapsed minutes later. It becomes late strictly after that deadline. A failure stays failed until a later success, and skipping a run never counts as success.
 
