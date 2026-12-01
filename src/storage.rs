@@ -1,6 +1,6 @@
 use laravel::db::{self, col, values};
 
-use crate::{NewLog, ScheduleMonitor};
+use crate::{NewLog, RegistrationError, ScheduleMonitor};
 
 pub(crate) async fn migrate(monitor: &ScheduleMonitor) -> laravel::Result<()> {
     let connection = db::default_connection()?;
@@ -41,9 +41,7 @@ pub(crate) async fn migrate(monitor: &ScheduleMonitor) -> laravel::Result<()> {
         if connection.schema().has_table(name).await?
             && !connection.schema().has_columns(name, columns).await?
         {
-            return Err(std::io::Error::other(format!(
-                "monitor table {name} has an incompatible schema; select separate table_names before migrate"
-            )).into());
+            return Err(RegistrationError::IncompatibleSchema(name.to_owned()).into());
         }
     }
     if !connection
@@ -187,7 +185,7 @@ pub(crate) async fn sync(monitor: &ScheduleMonitor, keep_old: bool) -> laravel::
         let now = now_ms();
         let minute = now - now.rem_euclid(60_000);
         for task in monitor.tasks.values() {
-            let row = values! { name: task.name.clone(), cron_expression: task.expression.clone(), timezone: task.timezone.clone(), grace_minutes: i64::from(task.grace_minutes), registered_at: minute };
+            let row = values! { name: task.name.as_str(), cron_expression: task.expression.as_str(), timezone: task.timezone.as_str(), grace_minutes: i64::from(task.grace_minutes), registered_at: minute };
             db::table(monitor.tasks_table.as_str()).upsert(row, ["name"], ["cron_expression", "timezone", "grace_minutes"]).await?;
             if !task.monitor_at_oh_dear {
                 set_ping_url(monitor, &task.name, None).await?;
@@ -196,7 +194,7 @@ pub(crate) async fn sync(monitor: &ScheduleMonitor, keep_old: bool) -> laravel::
         if !keep_old {
             for old in tasks(monitor).await? {
                 if !monitor.tasks.contains_key(&old.name) {
-                    db::table(monitor.logs_table.as_str()).filter(col("task_name").eq(old.name.clone())).delete().await?;
+                    db::table(monitor.logs_table.as_str()).filter(col("task_name").eq(old.name.as_str())).delete().await?;
                     db::table(monitor.tasks_table.as_str()).filter(col("name").eq(old.name)).delete().await?;
                 }
             }
@@ -247,11 +245,7 @@ pub(crate) async fn record(monitor: &ScheduleMonitor, log: NewLog<'_>) -> larave
         let task = db::table(monitor.tasks_table.as_str()).filter(col("name").eq(log.task_name));
         let ping_url: Option<Option<String>> = task.select(["ping_url"]).first().await?;
         let Some(ping_url) = ping_url else {
-            return Err(crate::RegistrationError::UnknownTask(format!(
-                "{}: run schedule-monitor:sync first",
-                log.task_name
-            ))
-            .into());
+            return Err(RegistrationError::NotSynchronized(log.task_name.to_owned()).into());
         };
         let id = db::table(monitor.logs_table.as_str()).insert_get_id(values! {
             task_name: log.task_name, kind: log.kind, created_at: now, runtime_ms: log.runtime_ms,
@@ -279,9 +273,7 @@ pub(crate) async fn set_ping_url(
     db::transaction(async |_| {
         let task = db::table(monitor.tasks_table.as_str()).filter(col("name").eq(name));
         if !task.exists().await? {
-            return Err(
-                crate::RegistrationError::UnknownTask(format!("{name}: sync first")).into(),
-            );
+            return Err(RegistrationError::NotSynchronized(name.to_owned()).into());
         }
         task.update(values! { ping_url: url, registered_on_oh_dear_at: url.map(|_| now_ms()) })
             .await?;
@@ -332,7 +324,7 @@ pub(crate) async fn acknowledge_ping(
             .await?;
         if delivered {
             db::table(monitor.tasks_table.as_str())
-                .filter(col("name").eq(log.task_name.clone()))
+                .filter(col("name").eq(log.task_name.as_str()))
                 .update(values! { last_pinged_at: now_ms() })
                 .await?;
         }

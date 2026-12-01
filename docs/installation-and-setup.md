@@ -3,17 +3,27 @@ title: Installation
 weight: 3
 ---
 
-Requires Rust 1.99 or newer and `laravel-rust =0.1.0`. This crate has `publish = false` and is not available on crates.io.
+- Use Rust 1.99 or newer and `laravel-rust =0.1.0`.
+- Clone this repository next to your application. The crate is not on crates.io and has `publish = false`.
+- Add the dependency, selecting your application's database driver:
 
 ```toml
 [dependencies]
 spatie-laravel-schedule-monitor = { path = "../laravel-schedule-monitor-rust", default-features = false, features = ["database-mysql"] }
 ```
 
-The library target remains `spatie_schedule_monitor`; Rust imports do not include `laravel`.
+- Import the library as `spatie_schedule_monitor`.
+- Enable `database-mysql`, `database-postgres`, or `database-sqlite`. SQLite is enabled by default for local testing. Storage uses the framework's default connection and application clock.
 
-Enable `database-mysql`, `database-postgres`, or `database-sqlite` to match the application. SQLite is enabled by default for local testing. The package uses the framework's default database connection, query builder, schema API, transaction context and application clock.
+## Set up the monitor
 
-Run `monitor.migrate()` within the application context as part of a database migration. It also adds missing nullable output and delivery-metadata columns to an existing native monitor schema. If another schema owns the default table names, configure `.table_names(tasks, logs)?` before cloning or installing the monitor. See [table names](usage.md#table-names). Register `service_provider(monitor)` with the application's native provider list, or use `monitor.install(builder)`. The package-tools provider registers listeners, commands and a typed `Config` section; it never migrates, synchronizes or schedules tasks during boot. Then run `schedule-monitor:sync` and configure the host to invoke native `schedule:run`. This package does not start its own scheduler or worker.
+1. Define your tasks and attach each definition to a native task. Follow the runnable [usage example](usage.md).
+2. If another schema owns the default table names, select unused [table names](usage.md#table-names) before cloning or installing the monitor. Prefixes such as `rust_` are supported.
+3. Install once with `monitor.install(builder)` or `providers.add(service_provider(monitor))`. The package-tools provider registers listeners, commands and typed `Config` defaults. It does not migrate or schedule work during boot.
+4. Run `monitor.migrate()` in an application-context database migration. It creates missing tables and adds nullable package columns to an existing monitor schema. It rejects incompatible tables without converting or dropping them.
+5. Run `schedule-monitor:sync`, then configure the host to invoke native `schedule:run` every minute. This package does not start a scheduler or worker.
 
-Use a shared lock-capable cache and `without_overlapping()` when multiple runners can execute the same task. An in-memory cache only coordinates one process. Ensure the host allows long-running scheduler invocations; a 45-minute grace period does not extend a host's process timeout.
+## Configure the host
+
+- Use `without_overlapping()` with a shared lock-capable cache when multiple runners can execute the same task. An in-memory cache only coordinates one process.
+- Allow long-running scheduler invocations. A 45-minute grace period does not extend the host's process timeout.

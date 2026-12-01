@@ -67,7 +67,7 @@ async fn terminal(
         NewLog {
             task_name: &result.task.name,
             kind,
-            runtime_ms: Some(result.duration.as_millis() as i64),
+            runtime_ms: Some(i64::try_from(result.duration.as_millis())?),
             exit_code: result.exit_code,
             failure_message: message.as_deref(),
             output: output.as_deref(),

@@ -45,9 +45,14 @@ monitor.register("search-crawl", schedule.command("site-search:crawl --sync"))?
 # }
 ```
 
-Call `monitor.clone().install(builder)` or register `service_provider(monitor)` with the native provider list. The provider uses `spatie-laravel-package-tools` for typed configuration, listeners and commands. Inside `with_schedule`, call `register` on a validated `MonitoredTask` cloned into the monitor, or use the fallible `monitor.register` lookup. Run `monitor.migrate()` in a database migration, then `schedule-monitor:sync` before the first scheduler invocation. If another schema owns the default tables, choose unused names with `.table_names(tasks, logs)?` before cloning or installing. All default storage operations share those names. See the [usage guide](docs/usage.md) for an executable application example.
+1. Define each task once, then attach it to the native scheduler with `register`. Configure hooks and overlap locks through the native task API.
+2. Select unused tables with `.table_names(tasks, logs)?` if another schema owns the defaults. Names with a `rust_` prefix work across migrations, listeners, commands and ping delivery.
+3. Install with `monitor.clone().install(builder)` or `providers.add(service_provider(monitor))`. The provider uses `spatie-laravel-package-tools` for typed configuration, listeners and commands.
+4. Run `monitor.migrate()` in a database migration, then `schedule-monitor:sync` before the first scheduler invocation.
+5. Follow the [runnable application example](docs/usage.md) for database setup and scheduler execution.
 
-The scheduler waits for concurrent tasks to finish. The task above runs at Monday `02:00` Brussels time, with a deadline 45 elapsed minutes later. It becomes late strictly after that deadline. A failure stays failed until a later success, and skipping a run never counts as success.
+- The scheduler waits for concurrent tasks to finish. The example runs on Monday at `02:00` Brussels time, with 45 elapsed minutes of grace.
+- A task becomes late strictly after its deadline. A failure stays failed until a later success; skipping a run never counts as success.
 
 ## Operational boundaries
 
@@ -60,11 +65,26 @@ The scheduler waits for concurrent tasks to finish. The task above runs at Monda
 
 ## Commands
 
-`schedule-monitor:sync [--keep-old]` synchronizes local definitions, preserving history for retained tasks. Without `--keep-old`, removed definitions and their logs are deleted. Remote synchronization requires the explicit `--oh-dear <monitor-id>` option. With `--keep-old`, it registers missing checks without replacing remote ones; without it, it replaces that remote monitor's checks.
+- `schedule-monitor:sync [--keep-old]` synchronizes local definitions and preserves retained tasks' history. Without `--keep-old`, it deletes removed definitions and their logs.
+- `schedule-monitor:list` writes JSON health.
+- `schedule-monitor:verify` exits with status 1 for failed, late or unsynchronized tasks.
+- `schedule-monitor:prune [--days <days>]` deletes logs strictly older than the retention period, defaulting to 30 days. It keeps task health and pending pings.
+- `schedule-monitor:sync --oh-dear <monitor-id>` replaces remote checks. Add `--keep-old` to create missing checks without replacing existing ones. Both require authorization to write to that monitor.
+- `schedule-monitor:verify --oh-dear <monitor-id>` also verifies credentials and connectivity with a GET.
 
-`schedule-monitor:list` writes JSON health. `schedule-monitor:verify` exits with status 1 for failed or late tasks, or unsynchronized definitions. Its optional `--oh-dear <monitor-id>` also verifies remote credentials and connectivity with a GET. `schedule-monitor:prune [--days <days>]` deletes logs strictly older than the configured retention period, defaulting to 30 days, while keeping task health and pending pings.
+## Customization and errors
 
-Oh Dear provisioning and delivery require explicit opt-in. Use `.queue_pings()` for native queued delivery or `.ping_job(factory)` for an application job with its own options. Use `.store(application_store)` to replace task/log persistence with custom native models. See [monitoring and Oh Dear](docs/monitoring.md) and [customization](docs/customization.md). Nothing sends HTTP requests merely because the package is installed.
+- Use `.queue_pings()` for native queued delivery or `.ping_job(factory)` for an application job. Installation alone sends no HTTP requests.
+- Use `.store(application_store)` to replace task/log persistence with application models.
+- Handle invalid definitions with `RegistrationError` and invalid client configuration with `OhDearError`. Async operations use `laravel::Result`; the framework preserves the underlying error type.
+- Read [monitoring and Oh Dear](docs/monitoring.md) and [customization](docs/customization.md) before enabling delivery.
+
+```rust
+use spatie_schedule_monitor::{OhDear, OhDearError};
+
+let error = OhDear::new("file:///not-an-http-endpoint", "").unwrap_err();
+assert!(matches!(error, OhDearError::InvalidUrl));
+```
 
 ## Testing
 

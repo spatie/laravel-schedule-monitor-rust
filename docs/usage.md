@@ -3,7 +3,9 @@ title: Usage
 weight: 4
 ---
 
-Define the monitor once, then apply each definition to the corresponding native scheduler task. `register` sets its stable name and execution schedule. Add arguments, locks and completion hooks through the native task API.
+1. Define the monitor once.
+2. Apply each definition to its native task with `register`, which sets the name and schedule.
+3. Add arguments, locks and completion hooks through the native task API.
 
 This example runs a harmless callback through the real scheduler and checks the persisted history:
 
@@ -18,7 +20,7 @@ let cleanup = MonitoredTask::new("cleanup", "0 2 * * 1")?
     .timezone("Europe/Brussels")?
     .grace_minutes(45);
 let monitor = ScheduleMonitor::new([cleanup.clone()])?
-    .table_names("app_scheduled_tasks", "app_scheduled_task_logs")?;
+    .table_names("rust_scheduled_tasks", "rust_scheduled_task_logs")?;
 let builder = Application::configure()
     .replace_env(Env::default())
     .with_config(|config, _| {
@@ -49,36 +51,41 @@ app.scope(async || {
 # }).unwrap();
 ```
 
-Select the application's normal MySQL or Postgres connection in production; the in-memory database above is only an executable example. Use `monitor.migrate()` from a migration, not on every web request. It creates missing tables and adds nullable package columns to an existing native schema. Migration preflights both tables before making changes and rejects tables missing the native base columns. It does not convert or drop another application's tables.
+- Select your application's normal database connection in production. This example uses in-memory SQLite.
+- Call `monitor.migrate()` from a migration, not on every web request. It creates missing tables and adds nullable package columns to an existing monitor schema.
+- Migration checks both tables before changing either. It rejects missing base columns without converting or dropping another application's tables.
 
 ## Table names
 
-The defaults are `monitored_scheduled_tasks` and `monitored_scheduled_task_log_items`. If another schema already owns those tables, select unused names with `.table_names(tasks, logs)?` as above. Names must be distinct ignoring case, contain only ASCII letters, digits or underscores, start with a letter or underscore, and be at most 46 bytes long. The length limit leaves room for native index-name suffixes. Qualified database/schema names are not accepted; the package uses the application's default connection.
-
-Configure names before cloning or installing the monitor. Use that same configuration in migrations, commands and workers. Default migration, sync, event listeners, reads, pruning and Oh Dear's outbox all use the selected names. Changing names does not move existing data. An application can leave its existing tables and rows untouched while storing new monitor state separately. A custom `MonitorStore` owns its own model/table mapping; see [customization](customization.md).
+- Defaults are `monitored_scheduled_tasks` and `monitored_scheduled_task_log_items`.
+- Select unused names with `.table_names(tasks, logs)?` before cloning or installing. Use the same configuration in migrations, commands and workers.
+- Names must be distinct ignoring case, use ASCII letters, digits or underscores, start with a letter or underscore, and contain at most 46 bytes. The limit leaves room for native index-name suffixes.
+- Qualified database/schema names are not accepted. The package uses the application's default connection.
+- Migration, sync, listeners, reads, pruning and the outbox all use these names. Changing names does not move existing data.
+- A custom `MonitorStore` owns its own model/table mapping. See [customization](customization.md).
 
 ## Native registration
 
-Fully configure a `MonitoredTask`, clone it into the monitor, then call its infallible `register(task)` inside `with_schedule`. This avoids a fallible name lookup in a callback that cannot return `Result`. `monitor.register(name, task)?` remains available when a fallible lookup is useful; both use the same registration implementation. Keep cloned definitions identical to the ones installed on the monitor.
-
-For commands, replace `schedule.call(...)` with `schedule.command("command:name --option")`. The monitor observes real exit codes, exceptions and hook failures. Native jobs dispatched to a queue report dispatch success, not worker completion. A synchronous scheduled command that performs a crawl is monitored until it exits. There is no need to detach it to run alongside other tasks.
-
-Install once. Register every task you want monitored, using a unique name per schedule even when two schedules invoke the same command. Definitions alone do not schedule anything. Because the framework cannot enumerate tasks publicly, sync cannot prove that each definition was attached to a native task; an unattached definition eventually becomes late.
-
-`monitor.definitions()` iterates all registered local definitions. `monitor.cron_checks()` contains only remote-enabled tasks, so do not use it to register local schedules when some tasks have `.monitor_at_oh_dear(false)`.
-
-Local output storage is opt-in. Configure `.store_output(true)` on the definition and `.send_output_to(path)` on its native command or process. The monitor reads that file after success or failure. Default definitions store no output; callbacks and queued jobs have no process output file. Append-mode files include earlier runs, and captured output is not size-limited. Keep sensitive or unbounded output out of the monitor database.
-
-The cron expression is minute-resolution. The monitor follows the scheduler's union semantics when both day-of-month and day-of-week are restricted. Do not override the expression after registration. Event handling rejects native expression drift, but the framework does not include sub-minute repeat metadata or explicit-name identity in events.
+- Fully configure a `MonitoredTask`, clone it into the monitor, then use its infallible `register(task)` inside `with_schedule`. Keep cloned definitions identical.
+- Use `monitor.register(name, task)?` when a fallible name lookup is useful. Both methods share the same registration code.
+- Use `schedule.command("command:name --option")` for commands. The monitor observes exit codes, exceptions and hook failures until the command exits.
+- Queued native jobs report dispatch success, not worker completion. Commands can run alongside other tasks without being detached.
+- Install once, using a unique name per schedule. Definitions alone do not schedule work. The framework cannot enumerate tasks publicly, so sync cannot detect unattached definitions; they eventually become late.
+- `monitor.definitions()` includes every local definition. `monitor.cron_checks()` contains only remote-enabled tasks and must not be used to register local schedules.
+- Output storage is opt-in. Set `.store_output(true)` on the definition and `.send_output_to(path)` on its native command or process. The monitor reads the file after success or failure.
+- Callbacks and queued jobs have no process output file. Append-mode files include earlier output, and capture is not size-limited. Do not store sensitive or unbounded output.
+- Cron expressions have minute resolution and use union semantics when both day fields are restricted. Do not override the name or expression after registration or add sub-minute repeats. Events expose expression drift but not repeat metadata or explicit-name identity.
 
 ## Timezones
 
-UTC is the default. `.timezone("Europe/Brussels")?` interprets the cron fields as Brussels wall time. Invalid or unavailable IANA names return `RegistrationError::UnsupportedTimezone`. All persisted event instants and deadline values remain UTC epoch milliseconds.
-
-The framework's cron scheduler is UTC-only. For a non-UTC definition, `register` keeps the native task registered at `* * * * *` and adds a native `when` predicate. That predicate and completion deadlines use the same zoned cron definition. Commands, callbacks and job dispatches retain their native hooks and locks. Carrier minutes outside the local cron produce no monitor logs, pings or expected completions. `schedule:list` shows the carrier cron; `monitor.tasks()` and `cron_checks()` contain the actual local expression and timezone.
-
-Register each task once, even when it is not due at application startup. Do not construct tasks conditionally by the current time or add an hourly predicate in the application. Put monitor registration before any custom predicates, and do not apply native UTC time windows to a local schedule unless that is intentional. The gate reads the application clock when native predicates are evaluated. The framework does not expose its invocation-minute snapshot to predicates, so do not delay these tasks behind a long `blocking()` task or slow predicates. A delayed invocation can miss a local minute; the monitor still expects it and reports it late.
-
-Nonexistent local minutes during a forward clock change are skipped, not shifted. Repeated local minutes during a backward change are due twice, once at each real instant. For Brussels in 2026, daily `02:30` has no occurrence on March 29 and has occurrences at `00:30Z` and `01:30Z` on October 25. A success at the first repeated occurrence leaves the second occurrence expected. Overlap locks still skip an occurrence if the preceding execution is running; a skipped occurrence does not count as success.
-
-Grace uses elapsed minutes, not wall-clock arithmetic. Daily midnight schedules have 23 or 25 elapsed hours between occurrences across Brussels DST changes. A missed daily or weekly deadline stays attached to its original due instant even when a later period passes. Keep the timezone database current on every scheduler and monitoring host so both resolve the same civil times.
+- UTC is the default. `.timezone("Europe/Brussels")?` selects Brussels wall time. Unavailable IANA names return `RegistrationError::UnsupportedTimezone`.
+- Persisted events and deadlines use UTC epoch milliseconds. Grace uses elapsed minutes, not wall-clock arithmetic.
+- For non-UTC schedules, `register` adds a native every-minute carrier and `when` predicate. The predicate and deadlines use the same zoned cron. Native hooks and locks remain intact.
+- Carrier minutes outside the local cron create no logs, pings or expected completions. `schedule:list` shows the carrier; `monitor.tasks()` and `cron_checks()` show the local expression and timezone.
+- Register tasks once, even when not due at startup. Do not condition registration on the current time or add an hourly gate.
+- Register before custom predicates. Native time windows use UTC; apply them deliberately to local schedules.
+- The gate reads the application clock during predicate evaluation. Slow predicates or a preceding long `blocking()` task can delay evaluation past a local minute. The framework does not expose its invocation-minute snapshot to predicates; a missed occurrence still becomes late.
+- Forward clock changes skip nonexistent local minutes. Backward changes run repeated minutes twice. Brussels daily `02:30` has no occurrence on March 29, 2026, and two on October 25 at `00:30Z` and `01:30Z`.
+- Success at the first repeated minute leaves the second expected. Overlap locks can skip the second if the first is still running, but skips do not count as success.
+- Daily midnight schedules have 23 or 25 elapsed hours between occurrences across Brussels DST changes. A missed deadline stays attached to its original instant, even after later periods pass.
+- Keep timezone databases current on scheduler and monitoring hosts.

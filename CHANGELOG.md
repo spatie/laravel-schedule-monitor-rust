@@ -4,6 +4,9 @@ All notable changes to `spatie-laravel-schedule-monitor` will be documented in t
 
 ## Unreleased
 
+- Split task registration, monitor operations, health and errors into focused modules without changing import paths.
+- Return typed `OhDearError` values from client construction and ping endpoint configuration. Distinguish unsynchronized tasks, expression drift, schema conflicts and remote opt-out with `RegistrationError` variants.
+- Enforce selected pedantic Clippy checks and run the list-based setup and command guides as doctests.
 - Record concurrent task events safely with multiple SQLite connections by acquiring the transaction's write lock before reading task state.
 - Interpret IANA-local schedules through permanently registered native task gates, sharing timezone-aware occurrences with monitor deadlines. Skip nonexistent local minutes, expect both repeated minutes, and use elapsed-time grace.
 - Name the Cargo package `spatie-laravel-schedule-monitor`, retaining the `spatie_schedule_monitor` library import.
