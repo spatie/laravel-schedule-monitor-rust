@@ -7,7 +7,7 @@ use std::sync::{
 use std::time::Duration;
 
 use laravel::Application;
-use laravel::config::{Env, database::ConnectionConfig};
+use laravel::config::database::ConnectionConfig;
 use laravel::console::clap;
 use laravel::container::Inject;
 use laravel::testing::MakesConsoleRequests;
@@ -81,7 +81,6 @@ fn with_connection(
         .install(
             Application::configure()
                 .for_testing(env!("CARGO_MANIFEST_DIR"))
-                .replace_env(Env::default())
                 .with_config(move |config, _| {
                     config.database.default = "monitor".into();
                     config.database.add_connection("monitor", connection);
@@ -677,7 +676,7 @@ fn it_rejects_invalid_monitor_urls_without_exposing_the_input() {
 #[tokio::test]
 async fn it_reports_missing_api_configuration_without_sending_http_requests() {
     let app = Application::configure()
-        .replace_env(Env::default())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
         .create();
     app.scope(async || {
         let http = laravel::http::client::fake().prevent_stray_requests();
