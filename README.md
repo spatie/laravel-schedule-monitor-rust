@@ -46,6 +46,8 @@ cargo test --locked --all-targets --all-features
 cargo test --locked --doc --all-features
 ```
 
+Build integration-test applications with Laravel's `for_testing` defaults. Use `with_envs` for additional environment values rather than replacing the generated key and defaults. See the [testing guide](docs/testing.md).
+
 ## Changelog
 
 Please see [CHANGELOG](CHANGELOG.md) for more information on what has changed recently.

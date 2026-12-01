@@ -3,6 +3,8 @@ title: Testing
 weight: 5
 ---
 
+Build integration-test applications with `Application::configure().for_testing(root)`. Add any environment overrides with `with_envs`; calling `replace_env` afterward discards the generated application key and testing defaults. Database and queue settings can still be changed through `with_config`.
+
 1. Run formatting, strict Clippy, tests and rustdoc from the package directory:
 
 ```sh

@@ -3080,16 +3080,16 @@ dependencies = [
 
 [[package]]
 name = "spatie-laravel-package-tools"
-version = "0.1.0"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a431947584d540352f4476ecd384a1871561e4e60de96586e5574b74f6d98c09"
+checksum = "fa86eaade86685bc9b53d2dfc3e410fb432472ff3e8243b18e0fbe0187dba2be"
 dependencies = [
  "laravel-rust",
 ]
 
 [[package]]
 name = "spatie-laravel-schedule-monitor"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "cronexpr",
  "laravel-rust",

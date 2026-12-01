@@ -4,6 +4,11 @@ All notable changes to `spatie-laravel-schedule-monitor` will be documented in t
 
 ## Unreleased
 
+## 0.1.2
+
+- Preserve Laravel's generated application key and testing defaults instead of replacing the test environment.
+- Document native test setup and use Package Tools 0.1.2 without changing model, store, ping-job or task overrides.
+
 ## 0.1.1
 
 - Stop enabling SQLite by default. Applications select their database driver; SQLite remains a development-only dependency for tests.
