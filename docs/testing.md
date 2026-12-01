@@ -17,14 +17,13 @@ cargo doc --locked --no-deps --all-features
 - Clippy includes selected pedantic checks for error documentation, ownership, numeric conversion and allocation. It does not impose a line limit on readable integration scenarios or schema declarations.
 - README.md and every Markdown guide run as doctests. Rustdoc hides `# ` setup lines but compiles and executes them. Examples assert their results.
 
-2. Verify the local archive with the same unpublished package-tools revision as the manifest:
+2. Verify the local archive using the published dependencies:
 
 ```sh
-cargo package --locked --allow-dirty --config 'patch.crates-io.spatie-laravel-package-tools.git="https://github.com/spatie/laravel-package-tools-rust"' --config 'patch.crates-io.spatie-laravel-package-tools.rev="f6bd3392e3376617a7835b898d9b4daeae54bf55"'
+cargo package --locked --allow-dirty
 ```
 
-- This compiles the extracted archive without publishing either package. Cargo strips Git sources from registry archives, so the patch is required.
-- Keep the verification revision aligned with `Cargo.toml` when updating package-tools.
+- This compiles the extracted archive without publishing it. Version 0.1.0 and package-tools 0.1.0 are available on crates.io; no Git patch is required.
 
 3. Check the minimum supported Rust version:
 
