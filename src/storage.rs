@@ -223,20 +223,6 @@ pub(crate) async fn logs(monitor: &ScheduleMonitor, name: &str) -> laravel::Resu
 pub(crate) async fn record(monitor: &ScheduleMonitor, log: NewLog<'_>) -> laravel::Result<i64> {
     db::transaction(async |_| {
         let now = now_ms();
-        let task = db::table(monitor.tasks_table.as_str()).filter(col("name").eq(log.task_name));
-        let ping_url: Option<Option<String>> = task.select(["ping_url"]).first().await?;
-        let Some(ping_url) = ping_url else {
-            return Err(crate::RegistrationError::UnknownTask(format!(
-                "{}: run schedule-monitor:sync first",
-                log.task_name
-            ))
-            .into());
-        };
-        let id = db::table(monitor.logs_table.as_str()).insert_get_id(values! {
-            task_name: log.task_name, kind: log.kind, created_at: now, runtime_ms: log.runtime_ms,
-            exit_code: log.exit_code, failure_message: log.failure_message,
-            output: log.output, ping_pending: log.ping && ping_url.is_some()
-        }, "id").await?;
         let column = match log.kind {
             "starting" => "last_started_at",
             "finished" => "last_finished_at",
@@ -253,10 +239,25 @@ pub(crate) async fn record(monitor: &ScheduleMonitor, log: NewLog<'_>) -> larave
                 .set("last_result", log.kind)
                 .set("running", false);
         }
+        // Acquire SQLite's write lock before reading, avoiding a deferred read-to-write upgrade.
         db::table(monitor.tasks_table.as_str())
             .filter(col("name").eq(log.task_name))
             .update(updates)
             .await?;
+        let task = db::table(monitor.tasks_table.as_str()).filter(col("name").eq(log.task_name));
+        let ping_url: Option<Option<String>> = task.select(["ping_url"]).first().await?;
+        let Some(ping_url) = ping_url else {
+            return Err(crate::RegistrationError::UnknownTask(format!(
+                "{}: run schedule-monitor:sync first",
+                log.task_name
+            ))
+            .into());
+        };
+        let id = db::table(monitor.logs_table.as_str()).insert_get_id(values! {
+            task_name: log.task_name, kind: log.kind, created_at: now, runtime_ms: log.runtime_ms,
+            exit_code: log.exit_code, failure_message: log.failure_message,
+            output: log.output, ping_pending: log.ping && ping_url.is_some()
+        }, "id").await?;
         Ok(id)
     })
     .await

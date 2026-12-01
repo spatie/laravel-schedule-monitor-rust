@@ -359,6 +359,46 @@ async fn isolated_mysql_storage_preserves_original_source_ddl_and_rows() {
 }
 
 #[tokio::test]
+async fn concurrent_tasks_persist_every_event_with_multiple_sqlite_connections() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("monitor.sqlite");
+    let mut connection = ConnectionConfig::new(format!("sqlite://{}?mode=rwc", path.display()));
+    connection.max_connections = 4;
+    let monitor = ScheduleMonitor::new(
+        (0..12)
+            .map(|index| MonitoredTask::new(format!("concurrent-{index}"), "* * * * *").unwrap()),
+    )
+    .unwrap();
+    let app = with_connection(
+        connection,
+        monitor.clone(),
+        Fails::default(),
+        spatie_schedule_monitor::Config::default(),
+        |schedule, registration| {
+            for definition in registration.definitions() {
+                definition.register(schedule.call(|| async {}));
+            }
+        },
+    );
+    initialize(&app, "2026-11-30T12:00:00Z").await;
+    for _ in 0..3 {
+        app.command("schedule:run").await.assert_successful();
+    }
+    app.scope(async || {
+        for definition in monitor.definitions() {
+            let logs = monitor.logs(definition.name()).await.unwrap();
+            assert_eq!(
+                logs.iter().map(|log| log.kind.as_str()).collect::<Vec<_>>(),
+                [
+                    "starting", "finished", "starting", "finished", "starting", "finished"
+                ]
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn real_commands_persist_success_failure_runtime_and_recovery_across_applications() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("monitor.sqlite");
