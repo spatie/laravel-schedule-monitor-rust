@@ -4,6 +4,13 @@ All notable changes to `spatie-laravel-schedule-monitor` will be documented in t
 
 ## Unreleased
 
+## 0.1.1
+
+- Stop enabling SQLite by default. Applications select their database driver; SQLite remains a development-only dependency for tests.
+- Check isolated MySQL and PostgreSQL consumer builds separately from SQLite integration tests.
+
+## 0.1.0
+
 - Split task registration, monitor operations, health and errors into focused modules without changing import paths.
 - Return typed `OhDearError` values from client construction and ping endpoint configuration. Distinguish unsynchronized tasks, expression drift, schema conflicts and remote opt-out with `RegistrationError` variants.
 - Enforce selected pedantic Clippy checks and run the list-based setup and command guides as doctests.

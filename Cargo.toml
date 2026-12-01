@@ -1,17 +1,20 @@
 [package]
 name = "spatie-laravel-schedule-monitor"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.99"
 authors = ["Freek Van der Herten <freek@spatie.be>"]
 description = "Monitor scheduled tasks"
 license = "MIT"
 repository = "https://github.com/spatie/laravel-schedule-monitor-rust"
-documentation = "https://docs.rs/spatie-laravel-schedule-monitor"
+documentation = "https://spatie.be/docs/laravel-schedule-monitor-rust/v1/introduction"
 readme = "README.md"
 keywords = ["spatie"]
 categories = ["development-tools"]
 include = ["/src/", "/tests/*.rs", "/tests/fixtures/", "/build.rs", "/docs/", "/README.md", "/LICENSE.md", "/CHANGELOG.md", "/CONTRIBUTING.md", "/SECURITY.md", "/Cargo.lock"]
+
+[package.metadata.docs.rs]
+features = ["database-sqlite"]
 
 [lib]
 name = "spatie_schedule_monitor"
@@ -25,12 +28,13 @@ serde_json = "1"
 thiserror = "2"
 
 [features]
-default = ["database-sqlite"]
+default = []
 database-sqlite = ["laravel/database-sqlite"]
 database-mysql = ["laravel/database-mysql"]
 database-postgres = ["laravel/database-postgres"]
 
 [dev-dependencies]
+laravel = { package = "laravel-rust", version = "=0.1.0", default-features = false, features = ["database-sqlite"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util"] }
 tempfile = "3"
 

@@ -47,7 +47,39 @@ jobs:
       - run: cargo test --locked --all-targets --all-features
       - run: cargo test --locked --doc --all-features
       - run: cargo doc --locked --no-deps --all-features
-      - run: cargo package --locked --allow-dirty
+      - run: cargo package --locked --allow-dirty --features database-sqlite
+
+  backends:
+    name: Isolated / ${{ matrix.backend }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [database-postgres, database-mysql]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Compile a consumer without development SQLite
+        shell: bash
+        run: |
+          mkdir -p target/backend-consumer/src
+          cat > target/backend-consumer/Cargo.toml <<EOF
+          [package]
+          name = "schedule-monitor-backend-consumer"
+          version = "0.0.0"
+          edition = "2024"
+          [workspace]
+          [dependencies]
+          spatie-laravel-schedule-monitor = { path = "../..", features = ["${{ matrix.backend }}"] }
+          EOF
+          echo 'pub use spatie_schedule_monitor::*;' > target/backend-consumer/src/lib.rs
+          cargo tree --manifest-path target/backend-consumer/Cargo.toml --edges normal,build > target/backend-tree.txt
+          if grep -q 'sqlx-sqlite' target/backend-tree.txt; then
+            cat target/backend-tree.txt
+            exit 1
+          fi
+          cargo check --manifest-path target/backend-consumer/Cargo.toml
 
   msrv:
     name: MSRV / 1.99.0
