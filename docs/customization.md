@@ -5,7 +5,9 @@ weight: 6
 
 ## Providers and configuration
 
-The package-tools provider installs native services, console commands and scheduler listeners. Use either `monitor.install(builder)` or `providers.add(service_provider(monitor))`, not both. Application configuration and service bindings run after provider defaults, so they can replace typed settings and the `ScheduleMonitor` or `OhDear` instances.
+- Install with `monitor.install(builder)` or `providers.add(service_provider(monitor))`, not both.
+- The package-tools provider registers services, console commands and scheduler listeners.
+- Application configuration and service bindings run after provider defaults. They can replace typed settings and the `ScheduleMonitor` or `OhDear` instances.
 
 ```rust
 use laravel::{Application, config::Env};
@@ -35,11 +37,15 @@ let app = Application::configure()
 # }
 ```
 
-`Config` also controls `ping_attempts`, `retry_delay` and `ping_lifetime`. Its queue name selects dispatch placement; it does not start a worker or select a queue connection. Set the native application's queue connection separately. Task names, cron expressions, timezones and grace periods belong to the explicit task definitions, not a second configuration registry.
+- `Config` also controls `ping_attempts`, `retry_delay` and `ping_lifetime`.
+- Its queue name selects dispatch placement, not a connection. Configure the application's queue connection and start its worker separately.
+- Keep task names, cron expressions, timezones and grace periods in task definitions.
 
 ## Native jobs
 
-Use `.queue_pings()` for the built-in job, or supply a factory for your native job type. Its options, middleware and injected services are ordinary framework APIs. The persisted log identifier selects one outbox entry, so different queued jobs do not each flush the entire outbox.
+- Use `.queue_pings()` for the built-in job, or `.ping_job(factory)` for your own native job.
+- Configure job options, middleware and injected services through the framework.
+- Each job receives one persisted log identifier, not the entire outbox.
 
 ```rust
 use laravel::{container::Inject, queue::Queueable};
@@ -65,14 +71,16 @@ let monitor = ScheduleMonitor::new([MonitoredTask::new("cleanup", "0 2 * * *")?]
 # }
 ```
 
-Bind the HTTP client and configure a non-sync native queue before opting in. A custom queue name in `Config` overrides the job type's default queue. The job still uses its own retry/timeout options. Neither provider registration nor the example above dispatches a job or contacts a monitor.
+- Bind the HTTP client and configure a non-sync queue before enabling delivery.
+- A queue name in `Config` overrides the job type's default queue. Retry and timeout options still belong to the job.
+- Neither provider registration nor this example dispatches a job or contacts a monitor.
 
 ## Task and log models
 
-Select an application-owned `MonitorStore` with `.store(application_store)` before cloning or installation. Every monitor operation enters this contract, including migrations, sync, health reads, event persistence, pruning, remote bindings and delivery acknowledgements. The default `DatabaseStore` uses the framework query builder, database transactions and the selected table names. It does not pretend to run ORM model hooks around bulk queries.
-
-Override `record` to create your native log model and update your native task model in one transaction. Native `#[model(hooks)]`, `Draft`, `Changes`, model connections and mapped columns remain available. Return the persisted log identifier for queued delivery. A task's log and health update must commit together. Preserve the distinction between success, failure, start and skip; a new start or skipped execution must not erase a failure or advance the last successful completion.
-
-The [executed custom-model example](https://github.com/spatie/laravel-schedule-monitor-rust/blob/main/tests/scheduler.rs) uses application `#[model]` types for the actual task/log rows. Their native create/update hooks change persisted values during real successful and failing scheduled commands. It maps an epoch-millisecond log column with `#[column("created_at")] event_at: i64` so the ORM does not treat it as an automatic `Timestamp` field.
-
-Default trait methods delegate to `DatabaseStore`. This supports a focused write policy when the same schema/read contract remains valid. If you replace tables, model connections or query scopes, implement the corresponding reads, sync, pruning and outbox methods together. A custom store owns that mapping; `.table_names(...)` configures the default database store, not arbitrary application models. The monitor passes its explicit `definitions()` to custom sync implementations through the monitor argument.
+- Select an application-owned `MonitorStore` with `.store(application_store)` before cloning or installation. All persistence operations use this contract, including outbox reads and acknowledgements.
+- Default trait methods use the same implementation as `DatabaseStore`, with framework queries, transactions and configured table names. Bulk queries do not run ORM hooks.
+- Override `record` to create your log model and update task health in one transaction. Return the log identifier for queued delivery. Use native `#[model(hooks)]`, `Draft`, `Changes`, model connections and mapped columns as needed.
+- Preserve success, failure, start and skip semantics. A new start or skip must not erase a failure or advance the last successful completion.
+- See the [executed custom-model example](https://github.com/spatie/laravel-schedule-monitor-rust/blob/main/tests/scheduler.rs). It maps the epoch-millisecond column with `#[column("created_at")] event_at: i64` to avoid automatic timestamp handling.
+- When replacing tables, connections or query scopes, implement the corresponding reads, sync, pruning and outbox methods together. `.table_names(...)` configures the default store, not arbitrary application models.
+- Use `monitor.definitions()` in a custom sync implementation to read the registered definitions.

@@ -46,6 +46,10 @@ impl ScheduleMonitor {
 
     /// Bind an already provisioned ping URL locally. Does not contact the external monitor.
     /// `None` discards pending pings as well. Remote-excluded tasks cannot bind a URL.
+    ///
+    /// # Errors
+    /// Returns a registration error for unknown or remote-excluded tasks,
+    /// [`OhDearError::InvalidUrl`] for an invalid URL, or an error from the configured store.
     pub async fn set_ping_url(&self, name: &str, url: Option<&str>) -> laravel::Result<()> {
         let definition = self
             .tasks
@@ -53,7 +57,7 @@ impl ScheduleMonitor {
             .ok_or_else(|| RegistrationError::UnknownTask(name.to_owned()))?;
         if let Some(url) = url {
             if !definition.monitor_at_oh_dear {
-                return Err(std::io::Error::other("task excludes remote monitoring").into());
+                return Err(RegistrationError::RemoteMonitoringDisabled(name.to_owned()).into());
             }
             validate_url(url)?;
         }
@@ -77,8 +81,8 @@ impl fmt::Debug for OhDear {
     }
 }
 
-fn validate_url(url: &str) -> laravel::Result<()> {
-    let url = reqwest::Url::parse(url).map_err(|_| std::io::Error::other("invalid monitor URL"))?;
+fn validate_url(url: &str) -> Result<(), OhDearError> {
+    let url = reqwest::Url::parse(url).map_err(|_| OhDearError::InvalidUrl)?;
     if !matches!(url.scheme(), "http" | "https")
         || url.host_str().is_none()
         || !url.username().is_empty()
@@ -86,10 +90,7 @@ fn validate_url(url: &str) -> laravel::Result<()> {
         || url.query().is_some()
         || url.fragment().is_some()
     {
-        return Err(std::io::Error::other(
-            "monitor URL must be HTTP(S) without credentials, query or fragment",
-        )
-        .into());
+        return Err(OhDearError::InvalidUrl);
     }
     Ok(())
 }
@@ -103,7 +104,11 @@ struct RemoteCheck {
 
 impl OhDear {
     /// Create a ten-second bounded client. Supply API base URL and token at runtime.
-    pub fn new(api_url: &str, token: impl Into<String>) -> laravel::Result<Self> {
+    ///
+    /// # Errors
+    /// Returns [`OhDearError::InvalidUrl`] unless the base is an HTTP(S) URL without
+    /// credentials, query or fragment. An empty token is allowed for ping-only clients.
+    pub fn new(api_url: &str, token: impl Into<String>) -> Result<Self, OhDearError> {
         validate_url(api_url)?;
         Ok(Self {
             client: client::Client::new()
@@ -121,7 +126,11 @@ impl OhDear {
 
     /// Use a custom ping origin/path followed by the remote check UUID when binding sync results.
     /// Does not change existing bindings or send requests. Ping requests never include the API token.
-    pub fn ping_endpoint(mut self, url: &str) -> laravel::Result<Self> {
+    ///
+    /// # Errors
+    /// Returns [`OhDearError::InvalidUrl`] unless the endpoint is an HTTP(S) URL without
+    /// credentials, query or fragment.
+    pub fn ping_endpoint(mut self, url: &str) -> Result<Self, OhDearError> {
         validate_url(url)?;
         self.ping_endpoint = Some(url.trim_end_matches('/').to_owned());
         Ok(self)
@@ -134,7 +143,7 @@ impl OhDear {
         data: Option<serde_json::Value>,
     ) -> laravel::Result<T> {
         if self.token.trim().is_empty() {
-            return Err(std::io::Error::other("Oh Dear API token is missing").into());
+            return Err(OhDearError::MissingToken.into());
         }
         let mut request = self
             .client
@@ -146,15 +155,19 @@ impl OhDear {
         Ok(request
             .ensure_successful()
             .await
-            .map_err(OhDearError::from_request)?
+            .map_err(|error| OhDearError::from_request(&error))?
             .json()
             .map_err(|_| OhDearError::InvalidResponse)?)
     }
 
     /// Explicitly verify credentials and monitor connectivity with a GET, without mutating it.
+    ///
+    /// # Errors
+    /// Returns [`OhDearError`] for missing credentials, a zero monitor ID, HTTP failure
+    /// or an invalid response, wrapped in the native framework error.
     pub async fn verify(&self, monitor_id: u64) -> laravel::Result<()> {
         if monitor_id == 0 {
-            return Err(std::io::Error::other("Oh Dear monitor id is missing").into());
+            return Err(OhDearError::MissingMonitorId.into());
         }
         let _: serde_json::Value = self
             .api(Method::GET, &format!("monitors/{monitor_id}"), None)
@@ -170,7 +183,7 @@ impl OhDear {
                 .filter(|uuid| {
                     !uuid.is_empty() && uuid.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
                 })
-                .ok_or_else(|| std::io::Error::other("missing or invalid remote check UUID"))?;
+                .ok_or(OhDearError::InvalidResponse)?;
             format!("{endpoint}/{uuid}")
         } else {
             check.ping_url.clone()
@@ -187,11 +200,7 @@ impl OhDear {
         let checks = monitor.cron_checks();
         for check in &checks {
             if !states.iter().any(|state| state.name == check.name) {
-                return Err(RegistrationError::UnknownTask(format!(
-                    "{}: sync locally first",
-                    check.name
-                ))
-                .into());
+                return Err(RegistrationError::NotSynchronized(check.name.clone()).into());
             }
         }
         Ok((checks, states))
@@ -199,6 +208,10 @@ impl OhDear {
 
     /// Replace remote checks, potentially deleting remote entries absent from this registry.
     /// This external write requires explicit authorization. Local `sync` never calls it.
+    ///
+    /// # Errors
+    /// Returns a storage or registration error if local definitions are not synchronized,
+    /// or [`OhDearError`] if the API request or returned bindings are invalid.
     pub async fn sync(&self, monitor_id: u64, monitor: &ScheduleMonitor) -> laravel::Result<()> {
         let (definitions, _) = self.local_checks(monitor).await?;
         let checks: Vec<RemoteCheck> = self
@@ -216,12 +229,12 @@ impl OhDear {
         let mut bindings = Vec::new();
         for check in &checks {
             if !expected.contains(check.name.as_str()) || !seen.insert(check.name.as_str()) {
-                return Err(RegistrationError::UnknownTask(check.name.clone()).into());
+                return Err(OhDearError::InvalidResponse.into());
             }
             bindings.push((&check.name, self.ping_url(check)?));
         }
         if seen != expected {
-            return Err(std::io::Error::other("incomplete cron check sync response").into());
+            return Err(OhDearError::InvalidResponse.into());
         }
         laravel::db::transaction(async |_| {
             for (name, url) in bindings {
@@ -234,6 +247,10 @@ impl OhDear {
 
     /// Create only locally unregistered remote checks, without replacing or deleting any.
     /// Each successful binding is persisted before the next request. This is an external write.
+    ///
+    /// # Errors
+    /// Returns a storage or registration error if local definitions are not synchronized,
+    /// or [`OhDearError`] if the API request or returned binding is invalid.
     pub async fn register_missing(
         &self,
         monitor_id: u64,
@@ -254,7 +271,7 @@ impl OhDear {
                 )
                 .await?;
             if check.name != definition.name {
-                return Err(RegistrationError::UnknownTask(check.name).into());
+                return Err(OhDearError::InvalidResponse.into());
             }
             monitor
                 .set_ping_url(&check.name, Some(&self.ping_url(&check)?))
@@ -265,6 +282,9 @@ impl OhDear {
 
     /// Deliver at most `limit` pending entries, oldest first. Uses the typed runtime retry policy.
     /// Failed delivery retains the entry; a crash after HTTP success may cause duplicate delivery.
+    ///
+    /// # Errors
+    /// Returns an error from storage, HTTP delivery or failure-event listeners.
     pub async fn flush_pings(
         &self,
         monitor: &ScheduleMonitor,
@@ -274,6 +294,9 @@ impl OhDear {
     }
 
     /// Deliver exactly one queued entry if it is still pending. Missing or disabled entries do nothing.
+    ///
+    /// # Errors
+    /// Returns an error from storage, HTTP delivery or failure-event listeners.
     pub async fn ping(
         &self,
         monitor: &ScheduleMonitor,
@@ -321,12 +344,12 @@ impl OhDear {
                     Ok(_) => break,
                     Err(error) if attempt == policy.ping_attempts.max(1) => {
                         laravel::event::dispatch(OhDearPingFailed {
-                            log: log.clone(),
+                            log,
                             attempts: attempt,
                             status: error.response().map(|response| response.status().as_u16()),
                         })
                         .await?;
-                        return Err(OhDearError::from_request(error).into());
+                        return Err(OhDearError::from_request(&error).into());
                     }
                     Err(_) => laravel::task::sleep(policy.retry_delay).await,
                 }
@@ -341,6 +364,15 @@ impl OhDear {
 /// Safe HTTP failure details without secret ping paths, request headers or response bodies.
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum OhDearError {
+    /// A URL is malformed or includes unsupported components. The input is never included.
+    #[error("monitor URL must be HTTP(S) without credentials, query or fragment")]
+    InvalidUrl,
+    /// API operations require a nonempty token; ping-only delivery does not.
+    #[error("Oh Dear API token is missing")]
+    MissingToken,
+    /// A monitor ID must be greater than zero.
+    #[error("Oh Dear monitor id is missing")]
+    MissingMonitorId,
     /// The native HTTP client could not complete a successful request.
     #[error("Oh Dear request failed (status {status:?}, timeout {timed_out})")]
     Request {
@@ -355,7 +387,7 @@ pub enum OhDearError {
 }
 
 impl OhDearError {
-    fn from_request(error: client::Error) -> Self {
+    fn from_request(error: &client::Error) -> Self {
         Self::Request {
             status: error.response().map(|response| response.status().as_u16()),
             timed_out: error.is_timeout(),

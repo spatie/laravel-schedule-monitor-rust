@@ -1,48 +1,66 @@
 ---
 title: Registering application commands
-weight: 6
+weight: 7
 ---
 
-Use a stable monitor name for each application command. Keep optional task definitions under the same condition as the corresponding native task registration.
+- Register the command with the application's console before scheduling it.
+- Give each schedule a unique monitor name, even when several schedules run the same command.
+- Attach the validated definition inside `with_schedule`, then add native hooks and locks.
 
-For the blog schedule, these definitions preserve the configured grace periods. This only constructs monitor metadata; it runs no commands:
+This example executes a console command through the scheduler and checks its history:
 
 ```rust
-# fn main() -> Result<(), spatie_schedule_monitor::RegistrationError> {
+use laravel::{Application, config::{Env, database::ConnectionConfig}, console::clap};
+use laravel::testing::MakesConsoleRequests;
 use spatie_schedule_monitor::{MonitoredTask, ScheduleMonitor};
 
-let cloud = true;
-let assets_on_object_storage = true;
-let mut tasks = vec![
-    MonitoredTask::new("health", "*/10 * * * *")?,
-    MonitoredTask::new("publish-posts", "*/10 * * * *")?,
-    MonitoredTask::new("clear-response-cache", "0 0 * * *")?,
-    MonitoredTask::new("backup-clean", "0 1 * * *")?,
-    MonitoredTask::new("backup-run", "0 3 * * *")?,
-    MonitoredTask::new("search-crawl", "0 2 * * 1")?
-        .grace_minutes(if cloud { 45 } else { 10 }),
-    MonitoredTask::new("prune", "0 0 * * *")?.grace_minutes(10),
-    MonitoredTask::new("popular-posts", "0 4,16 * * *")?,
-    MonitoredTask::new("newsletter-sync", "0 * * * *")?.grace_minutes(10),
-];
-if assets_on_object_storage {
-    tasks.push(MonitoredTask::new("backup-assets", "30 3 * * *")?.grace_minutes(30));
+#[derive(clap::Parser)]
+#[command(name = "app:cleanup")]
+struct Cleanup;
+
+#[laravel::console::command]
+impl Cleanup {
+    async fn handle(self) -> u8 { 0 }
 }
-let tasks = tasks.into_iter()
-    .map(|task| task.timezone("Europe/Brussels"))
-    .collect::<Result<Vec<_>, _>>()?;
-let monitor = ScheduleMonitor::new(tasks)?;
-# assert_eq!(monitor.cron_checks().len(), 10);
-# assert_eq!(monitor.cron_checks().iter().find(|task| task.name == "search-crawl").unwrap().grace_time_in_minutes, 45);
-# assert!(monitor.cron_checks().iter().all(|task| task.server_timezone == "Europe/Brussels"));
-# Ok(())
-# }
+
+# laravel::testing::__run(async {
+let cleanup = MonitoredTask::new("cleanup", "0 2 * * *")?
+    .timezone("Europe/Brussels")?
+    .grace_minutes(10);
+let monitor = ScheduleMonitor::new([cleanup.clone()])?;
+let app = monitor.clone().install(
+    Application::configure()
+        .replace_env(Env::default())
+        .with_config(|config, _| {
+            let mut connection = ConnectionConfig::new("sqlite::memory:");
+            connection.max_connections = 1;
+            config.database.add_connection("monitor", connection);
+            config.database.default = "monitor".into();
+        })
+        .with_commands(|commands, _| { commands.add::<Cleanup>(); })
+        .with_schedule(move |schedule, _| {
+            cleanup.register(schedule.command("app:cleanup"))
+                .without_overlapping();
+        })
+).create();
+app.travel_to("2026-11-30T01:00:00Z".parse::<laravel::time::Timestamp>()?);
+app.scope(async || monitor.migrate().await).await?;
+app.command("schedule-monitor:sync").await.assert_successful();
+app.command("schedule:run").await.assert_successful();
+app.scope(async || {
+    let logs = monitor.logs("cleanup").await?;
+    assert_eq!(logs.len(), 2);
+    assert_eq!(logs[1].kind, "finished");
+    assert_eq!(logs[1].exit_code, Some(0));
+    Ok::<_, laravel::Error>(())
+}).await?;
+# Ok::<_, laravel::Error>(())
+# }).unwrap();
 ```
 
-Inside `with_schedule`, call `monitor.register(name, schedule.command(command_line))` for each command. The real command implementations must be registered with the application's console. Retain the response-cache command's native completion hook that dispatches an edge-cache purge. Register popular-post fetching with `schedule.job(job)` if only queue dispatch should be monitored.
-
-The Cloud search crawl uses a synchronous command such as `site-search:crawl --sync`, with `without_overlapping()` and 45 minutes of grace. Native scheduled commands run concurrently, and `schedule:run` waits for their completion. There is no `run_in_background` method or detached completion event to emulate. Check the hosting platform's actual scheduler process timeout before relying on a 25-minute crawl.
-
-Pruning monitor history is `schedule-monitor:prune --days 30`. If the application also prunes login attempts, compose both operations in its pruning command or register two native tasks. Do not assume the monitor registers an application's model-pruning implementation.
-
-Every expression above is Brussels wall time. The Monday `02:00` crawl is due at `01:00Z` in winter and `00:00Z` in summer, with 45 elapsed minutes of grace on Cloud. Keep native tasks registered once; the monitor installs their execution gates and calculates deadlines from these same local definitions. See [timezone behavior](usage.md#timezones) for DST gap/fold rules and native scheduling limits. These examples run no application commands and activate no scheduler.
+- Keep optional definitions under the same condition as their native registration.
+- Use `schedule.job(job)` when monitoring queue dispatch, not worker completion.
+- Use `schedule-monitor:prune --days 30` to prune monitor logs. Application model pruning is separate.
+- Commands run concurrently unless configured otherwise. The scheduler waits for completion; there is no need to detach a long-running command.
+- Set grace for expected runtime, and check the host's process timeout independently.
+- See [timezones](usage.md#timezones) for local schedules, DST gaps and repeated minutes.

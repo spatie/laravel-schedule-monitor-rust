@@ -12,7 +12,9 @@ use laravel::console::clap;
 use laravel::container::Inject;
 use laravel::testing::MakesConsoleRequests;
 use laravel::time::Timestamp;
-use spatie_schedule_monitor::{Health, MonitoredTask, OhDear, RegistrationError, ScheduleMonitor};
+use spatie_schedule_monitor::{
+    Health, MonitoredTask, OhDear, OhDearError, RegistrationError, ScheduleMonitor,
+};
 
 #[derive(Clone, Debug, Default)]
 struct Fails(Arc<AtomicBool>);
@@ -208,7 +210,7 @@ async fn isolated_storage_preserves_source_tables(
         let before = source_snapshot().await;
         // An unconfigured migration reports the conflict instead of adopting the source schema.
         let error = ScheduleMonitor::new([]).unwrap().migrate().await.unwrap_err();
-        assert!(error.to_string().contains("incompatible schema"));
+        assert!(matches!(error.downcast_ref::<RegistrationError>(), Some(RegistrationError::IncompatibleSchema(table)) if table == "monitored_scheduled_tasks"));
         monitor.migrate().await.unwrap();
         monitor.migrate().await.unwrap();
         before
@@ -615,29 +617,88 @@ async fn absent_sync_fails_verification_instead_of_reporting_an_empty_healthy_sc
     let monitor = monitor("probe", "* * * * *", 5);
     let app = application(
         &directory.path().join("monitor.sqlite"),
-        monitor,
+        monitor.clone(),
         Fails::default(),
     );
     app.scope(async || laravel::resolve::<ScheduleMonitor>().await?.migrate().await)
         .await
         .unwrap();
+    app.scope(async || {
+        let error = monitor.statuses(laravel::now().timestamp()).await.unwrap_err();
+        assert!(matches!(error.downcast_ref::<RegistrationError>(), Some(RegistrationError::NotSynchronized(name)) if name == "probe"));
+    }).await;
     app.command("schedule-monitor:verify")
         .await
         .assert_exit_code(1);
 }
 
 #[test]
-fn registration_rejects_duplicates_invalid_cron_and_redacts_monitor_credentials() {
-    assert!(MonitoredTask::new("", "* * * * *").is_err());
-    assert!(MonitoredTask::new("bad", "61 * * * *").is_err());
-    assert!(MonitoredTask::new("seconds", "* * * * * *").is_err());
-    assert!(
-        ScheduleMonitor::new([
+fn it_rejects_empty_task_names_and_invalid_cron_expressions() {
+    assert!(matches!(
+        MonitoredTask::new("", "* * * * *"),
+        Err(RegistrationError::InvalidName(_))
+    ));
+    for expression in ["61 * * * *", "* * * * * *"] {
+        assert!(matches!(
+            MonitoredTask::new("probe", expression),
+            Err(RegistrationError::InvalidCron(_))
+        ));
+    }
+}
+
+#[test]
+fn it_rejects_duplicate_task_names() {
+    assert!(matches!(ScheduleMonitor::new([
             MonitoredTask::new("same", "* * * * *").unwrap(),
             MonitoredTask::new("same", "0 * * * *").unwrap()
-        ])
-        .is_err()
-    );
+        ]), Err(RegistrationError::InvalidName(name)) if name == "same"));
+}
+
+#[test]
+fn it_rejects_invalid_monitor_urls_without_exposing_the_input() {
+    for url in [
+        "not a URL",
+        "file:///secret-path",
+        "https://user:secret@example.test",
+        "https://example.test/ping?secret=value",
+        "https://example.test/ping#secret",
+    ] {
+        let error = OhDear::new(url, "token").unwrap_err();
+        assert!(matches!(error, OhDearError::InvalidUrl));
+        assert!(!format!("{error} {error:?}").contains("secret"));
+        let client = OhDear::new("https://example.test/api", "token").unwrap();
+        assert!(matches!(
+            client.ping_endpoint(url),
+            Err(OhDearError::InvalidUrl)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn it_reports_missing_api_configuration_without_sending_http_requests() {
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .create();
+    app.scope(async || {
+        let http = laravel::http::client::fake().prevent_stray_requests();
+        let client = OhDear::new("https://example.test/api", "").unwrap();
+        let missing_id = client.verify(0).await.unwrap_err();
+        assert!(matches!(
+            missing_id.downcast_ref::<OhDearError>(),
+            Some(OhDearError::MissingMonitorId)
+        ));
+        let missing_token = client.verify(123).await.unwrap_err();
+        assert!(matches!(
+            missing_token.downcast_ref::<OhDearError>(),
+            Some(OhDearError::MissingToken)
+        ));
+        http.assert_nothing_sent();
+    })
+    .await;
+}
+
+#[test]
+fn it_redacts_monitor_credentials_and_urls_from_debug_output() {
     let client = OhDear::new("https://example.test/api", "secret-test-token").unwrap();
     assert!(!format!("{client:?}").contains("secret-test-token"));
     assert!(!format!("{client:?}").contains("example.test"));
