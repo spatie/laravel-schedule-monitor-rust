@@ -4,16 +4,17 @@ weight: 3
 ---
 
 - Use Rust 1.99 or newer and `laravel-rust =0.1.0`.
-- Install version 0.1.0 from crates.io.
+- Install version 0.2.0 from crates.io.
 - Add the dependency, selecting your application's database driver:
 
 ```toml
 [dependencies]
-spatie-laravel-schedule-monitor = { version = "0.1.0", default-features = false, features = ["database-mysql"] }
+spatie-laravel-schedule-monitor = { version = "0.2.0", features = ["database-mysql"] }
 ```
 
 - Import the library as `spatie_schedule_monitor`.
-- Enable `database-mysql`, `database-postgres`, or `database-sqlite`. SQLite is enabled by default for local testing. Storage uses the framework's default connection and application clock.
+- Enable `database-mysql`, `database-postgres`, or `database-sqlite` here or on your application's `laravel-rust` dependency. No driver is enabled by default. SQLite is a development dependency for this repository's tests only. Storage uses the framework's default connection and application clock.
+- When upgrading from 0.1, SQLite applications must enable `database-sqlite` explicitly. Existing model, log-store, ping-job and native task customization points are unchanged.
 
 ## Set up the monitor
 

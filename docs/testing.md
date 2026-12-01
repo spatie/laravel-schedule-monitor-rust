@@ -20,10 +20,10 @@ cargo doc --locked --no-deps --all-features
 2. Verify the local archive using the published dependencies:
 
 ```sh
-cargo package --locked --allow-dirty
+cargo package --locked --allow-dirty --features database-sqlite
 ```
 
-- This compiles the extracted archive without publishing it. Version 0.1.0 and package-tools 0.1.0 are available on crates.io; no Git patch is required.
+- This compiles the extracted archive without publishing it, using registry dependencies without a Git patch. The explicit driver is required for Laravel 0.1.0's package verification build; it does not change the package's empty default features.
 
 3. Check the minimum supported Rust version:
 
@@ -46,6 +46,8 @@ cargo audit
 ## Database isolation
 
 - The ordinary suite uses file-backed SQLite, including incompatible-table sentinels and configured-table Oh Dear loopback requests.
+- SQLite is enabled in development dependencies only. CI compiles isolated MySQL-only and PostgreSQL-only consumers and rejects SQLite in their dependency trees, so test feature unification cannot hide a forced backend. The ordinary tests cover SQLite.
+- Laravel 0.1.0's database crate requires at least one concrete driver to compile. A backend-neutral dependency graph is supported, but applications must choose a driver. A zero-driver build currently fails in upstream database code.
 - The MySQL CI job uses MySQL 8.4. It checks that migration, sync, successful and failing commands, health reads and pruning preserve original source tables and sentinel rows.
 
 To run that test locally, set `SCHEDULE_MONITOR_TEST_DATABASE_URL` to a new empty disposable database, then run:
