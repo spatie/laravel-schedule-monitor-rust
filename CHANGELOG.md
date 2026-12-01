@@ -4,7 +4,7 @@ All notable changes to `spatie-laravel-schedule-monitor` will be documented in t
 
 ## Unreleased
 
-## 0.2.0
+## 0.1.1
 
 - Stop enabling SQLite by default. Applications select their database driver; SQLite remains a development-only dependency for tests.
 - Check isolated MySQL and PostgreSQL consumer builds separately from SQLite integration tests.
