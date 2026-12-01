@@ -20,7 +20,7 @@ cargo doc --locked --no-deps --all-features
 2. Verify the local archive with the same unpublished package-tools revision as the manifest:
 
 ```sh
-cargo package --locked --allow-dirty --config 'patch.crates-io.spatie-laravel-package-tools.git="https://github.com/spatie/laravel-package-tools-rust"' --config 'patch.crates-io.spatie-laravel-package-tools.rev="f5a00d0986f79b9270a9269739f67baa942b23e1"'
+cargo package --locked --allow-dirty --config 'patch.crates-io.spatie-laravel-package-tools.git="https://github.com/spatie/laravel-package-tools-rust"' --config 'patch.crates-io.spatie-laravel-package-tools.rev="f6bd3392e3376617a7835b898d9b4daeae54bf55"'
 ```
 
 - This compiles the extracted archive without publishing either package. Cargo strips Git sources from registry archives, so the patch is required.
