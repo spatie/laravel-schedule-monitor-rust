@@ -90,6 +90,9 @@ fn with_connection(
                 .with_services(move |services| {
                     services.instance(fails);
                 })
+                .with_errors(|errors, _| {
+                    errors.report_all(|error| eprintln!("scheduler application error: {error:?}"));
+                })
                 .with_commands(|commands, _| {
                     commands.add::<Probe>();
                 })
