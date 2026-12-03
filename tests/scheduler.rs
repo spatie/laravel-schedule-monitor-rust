@@ -409,7 +409,7 @@ async fn a_transient_sqlite_write_lock_preserves_events_without_rerunning_the_ta
         "sqlite://{}?mode=rwc",
         directory.path().join("monitor.sqlite").display()
     );
-    let mut connection = ConnectionConfig::new(format!("{url}&busy_timeout=100"));
+    let mut connection = ConnectionConfig::new(url.clone()).initialize("PRAGMA busy_timeout = 100");
     connection.max_connections = 4;
     let calls = Arc::new(AtomicUsize::new(0));
     let monitor = monitor("contended", "* * * * *", 5);
