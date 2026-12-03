@@ -219,7 +219,7 @@ pub(crate) async fn logs(monitor: &ScheduleMonitor, name: &str) -> laravel::Resu
 }
 
 pub(crate) async fn record(monitor: &ScheduleMonitor, log: NewLog<'_>) -> laravel::Result<i64> {
-    db::transaction(async |_| {
+    db::transaction_with_attempts(3, async |_| {
         let now = now_ms();
         let column = match log.kind {
             "starting" => "last_started_at",

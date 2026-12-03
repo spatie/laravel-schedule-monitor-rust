@@ -2,7 +2,7 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::Duration;
 
@@ -400,6 +400,80 @@ async fn concurrent_tasks_persist_every_event_with_multiple_sqlite_connections()
         }
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_transient_sqlite_write_lock_preserves_events_without_rerunning_the_task() {
+    let directory = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        directory.path().join("monitor.sqlite").display()
+    );
+    let mut connection = ConnectionConfig::new(format!("{url}&busy_timeout=100"));
+    connection.max_connections = 4;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let monitor = monitor("contended", "* * * * *", 5);
+    let app = with_connection(
+        connection,
+        monitor.clone(),
+        Fails::default(),
+        spatie_schedule_monitor::Config::default(),
+        {
+            let calls = Arc::clone(&calls);
+            move |schedule, registration| {
+                registration
+                    .definitions()
+                    .next()
+                    .unwrap()
+                    .register(schedule.call(move || {
+                        let calls = Arc::clone(&calls);
+                        async move {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }));
+            }
+        },
+    );
+    initialize(&app, "2026-11-30T12:00:00Z").await;
+
+    let pool = laravel::db::sqlx::SqlitePool::connect(&url).await.unwrap();
+    let mut writer = pool.begin().await.unwrap();
+    laravel::db::sqlx::query("UPDATE monitored_scheduled_tasks SET running = 0")
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let rolled_back = Arc::new(tokio::sync::Notify::new());
+    app.scope({
+        let rolled_back = Arc::clone(&rolled_back);
+        async move || {
+            laravel::db::listen(move |query| {
+                if query.sql == "ROLLBACK" {
+                    rolled_back.notify_one();
+                }
+            });
+        }
+    })
+    .await;
+
+    // Release the writer only after a real busy-timeout failure, not after a guessed delay.
+    let (result, ()) = tokio::join!(app.command("schedule:run"), async {
+        tokio::time::timeout(Duration::from_secs(10), rolled_back.notified())
+            .await
+            .expect("the blocked monitor transaction must roll back");
+        writer.rollback().await.unwrap();
+    });
+    result.assert_successful();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    app.scope(async || {
+        let logs = monitor.logs("contended").await.unwrap();
+        assert_eq!(
+            logs.iter().map(|log| log.kind.as_str()).collect::<Vec<_>>(),
+            ["starting", "finished"]
+        );
+        assert!(!monitor.tasks().await.unwrap()[0].running);
+    })
+    .await;
+    pool.close().await;
 }
 
 #[tokio::test]
