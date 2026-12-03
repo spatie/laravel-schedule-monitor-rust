@@ -2,7 +2,12 @@
 
 All notable changes to `spatie-laravel-schedule-monitor` will be documented in this file.
 
-## 0.1.3 - Unreleased
+## 0.1.4
+
+- Retry event persistence transactions after transient database lock failures, keeping task state and history atomic without rerunning scheduled tasks.
+- Surface reported application errors in scheduler tests and cover recovery from an actual SQLite busy timeout.
+
+## 0.1.3
 
 - Allow Laravel Rust and package-tools releases below 1.0 while retaining the existing minimum versions.
 - Add lowest/latest Laravel Rust compatibility checks and refresh the yanked pin-project-lite lockfile dependency.
