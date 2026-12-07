@@ -2,6 +2,10 @@
 
 All notable changes to `spatie-laravel-schedule-monitor` will be documented in this file.
 
+## 0.1.6 - 2026-12-07
+
+- Update cronexpr to 2.0, retaining timezone-aware scheduling, DST handling and day-field union semantics.
+
 ## 0.1.4
 
 - Retry event persistence transactions after transient database lock failures, keeping task state and history atomic without rerunning scheduled tasks.
