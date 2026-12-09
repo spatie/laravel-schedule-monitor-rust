@@ -75,7 +75,7 @@ jobs:
           EOF
           echo 'pub use spatie_schedule_monitor::*;' > target/backend-consumer/src/lib.rs
           cargo tree --manifest-path target/backend-consumer/Cargo.toml --edges normal,build > target/backend-tree.txt
-          if grep -q 'sqlx-sqlite' target/backend-tree.txt; then
+          if grep -q 'rusqlite v' target/backend-tree.txt; then
             cat target/backend-tree.txt
             exit 1
           fi

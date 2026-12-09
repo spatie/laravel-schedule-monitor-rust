@@ -145,19 +145,16 @@ async fn source_snapshot() -> serde_json::Value {
         let columns = connection.schema().columns(table).await.unwrap();
         let indexes = connection.schema().indexes(table).await.unwrap();
         let foreign_keys = connection.schema().foreign_keys(table).await.unwrap();
-        let projections = columns
-            .iter()
-            .map(|column| format!("CAST(`{}` AS CHAR)", column.name.replace('`', "``")))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let rows = connection
-            // Table names are literals; column identifiers come from the fixture and are quoted.
-            .query(laravel::db::sqlx::AssertSqlSafe(format!(
-                "SELECT {projections} FROM `{table}` ORDER BY id"
-            )))
-            .select()
-            .await
-            .unwrap();
+        // Keep fixture SQL literal so the test supports both SQLx and native framework drivers.
+        let sql = match table {
+            "monitored_scheduled_tasks" => {
+                "SELECT CAST(id AS CHAR), CAST(name AS CHAR), CAST(type AS CHAR), CAST(cron_expression AS CHAR), CAST(ping_url AS CHAR), CAST(last_started_at AS CHAR), CAST(last_finished_at AS CHAR), CAST(last_failed_at AS CHAR), CAST(last_skipped_at AS CHAR), CAST(registered_on_oh_dear_at AS CHAR), CAST(last_pinged_at AS CHAR), CAST(grace_time_in_minutes AS CHAR), CAST(created_at AS CHAR), CAST(updated_at AS CHAR), CAST(timezone AS CHAR) FROM monitored_scheduled_tasks ORDER BY id"
+            }
+            _ => {
+                "SELECT CAST(id AS CHAR), CAST(monitored_scheduled_task_id AS CHAR), CAST(type AS CHAR), CAST(meta AS CHAR), CAST(created_at AS CHAR), CAST(updated_at AS CHAR) FROM monitored_scheduled_task_log_items ORDER BY id"
+            }
+        };
+        let rows = connection.query(sql).select().await.unwrap();
         let rows: Vec<Vec<Option<String>>> = rows
             .iter()
             .map(|row| {
@@ -436,10 +433,13 @@ async fn a_transient_sqlite_write_lock_preserves_events_without_rerunning_the_ta
     );
     initialize(&app, "2026-11-30T12:00:00Z").await;
 
-    let pool = laravel::db::sqlx::SqlitePool::connect(&url).await.unwrap();
+    let pool = app
+        .scope(async || laravel::db::default_connection().unwrap())
+        .await;
     let mut writer = pool.begin().await.unwrap();
-    laravel::db::sqlx::query("UPDATE monitored_scheduled_tasks SET running = 0")
-        .execute(&mut *writer)
+    writer
+        .query("UPDATE monitored_scheduled_tasks SET running = 0")
+        .statement()
         .await
         .unwrap();
     let rolled_back = Arc::new(tokio::sync::Notify::new());

@@ -24,6 +24,8 @@ jobs:
         include:
           - laravel: '0.1.0'
             package-tools: '0.1.2'
+          - laravel: '0.3.0'
+            package-tools: '0.1.8'
           - laravel: latest
             package-tools: latest
     steps:
