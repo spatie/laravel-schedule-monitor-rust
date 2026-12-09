@@ -4,12 +4,12 @@ weight: 3
 ---
 
 - Use Rust 1.99 or newer and `laravel-rust >=0.1.0, <1.0`.
-- Install version 0.1.3 from crates.io.
+- Install version 0.1.7 from crates.io.
 - Add the dependency, selecting your application's database driver:
 
 ```toml
 [dependencies]
-spatie-laravel-schedule-monitor = { version = "0.1.3", features = ["database-mysql"] }
+spatie-laravel-schedule-monitor = { version = "0.1.7", features = ["database-mysql"] }
 ```
 
 - Import the library as `spatie_schedule_monitor`.

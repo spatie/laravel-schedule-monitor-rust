@@ -2,6 +2,11 @@
 
 All notable changes to `spatie-laravel-schedule-monitor` will be documented in this file.
 
+## 0.1.7 - 2026-12-09
+
+- Support Laravel Rust 0.3's native database API while retaining Laravel Rust 0.1 compatibility.
+- Refresh locked dependencies and test the supported minimum, 0.3 and latest framework releases.
+
 ## 0.1.6 - 2026-12-07
 
 - Update cronexpr to 2.0, retaining timezone-aware scheduling, DST handling and day-field union semantics.
