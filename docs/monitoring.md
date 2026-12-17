@@ -9,6 +9,7 @@ weight: 5
 - A task becomes late strictly after its first expected completion plus grace. Missing another period does not reset the deadline.
 - A success advances the expected run to the next occurrence. Failure stays failed until a later success, even if another run starts. The last persisted terminal event breaks timestamp ties.
 - Use `statuses(timestamp)` for an explicit instant. `schedule-monitor:verify` uses the application clock.
+- `statuses` returns `NotSynchronized` while any definition has no persisted state, so verification never reports an unsynchronized schedule as healthy. `status(name, timestamp)` reads one task and returns `None` until sync persists it, so a deploy that adds a task does not hide the health of the others.
 - Failed executions produce one failed terminal log, even though the native scheduler emits both finished and failed events. Constraint or lock failures may have no starting event.
 - Skipped runs do not satisfy completion deadlines. Non-UTC carrier minutes outside the local cron produce no monitor logs or expected completions. See [timezones](usage.md#timezones).
 - `schedule-monitor:prune --days 30` keeps the exact 30-day boundary, health timestamps and pending pings. After a long consumer outage, expire pending entries through the outbox consumer before pruning.

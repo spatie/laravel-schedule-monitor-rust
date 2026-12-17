@@ -708,6 +708,40 @@ async fn absent_sync_fails_verification_instead_of_reporting_an_empty_healthy_sc
         .assert_exit_code(1);
 }
 
+#[tokio::test]
+async fn a_task_awaiting_sync_leaves_the_health_of_synchronized_tasks_readable() {
+    let directory = tempfile::tempdir().unwrap();
+    let fails = Fails::default();
+    let app = application(
+        &directory.path().join("monitor.sqlite"),
+        monitor("probe", "*/10 * * * *", 5),
+        fails.clone(),
+    );
+    initialize(&app, "2026-11-30T12:00:00Z").await;
+    fails.0.store(true, Ordering::SeqCst);
+    app.command("schedule:run").await.assert_exit_code(1);
+
+    // A deploy adds a task to the schedule, and schedule-monitor:sync hasn't run since.
+    let deployed = ScheduleMonitor::new([
+        MonitoredTask::new("probe", "*/10 * * * *")
+            .unwrap()
+            .grace_minutes(5),
+        MonitoredTask::new("invoices", "0 7 * * *").unwrap(),
+    ])
+    .unwrap();
+    app.scope(async || {
+        let now = laravel::now().timestamp();
+        let error = deployed.statuses(now).await.unwrap_err();
+        assert!(matches!(error.downcast_ref::<RegistrationError>(), Some(RegistrationError::NotSynchronized(name)) if name == "invoices"));
+        let probe = deployed.status("probe", now).await.unwrap().unwrap();
+        assert_eq!(probe.health, Health::Failed);
+        assert!(deployed.status("invoices", now).await.unwrap().is_none());
+        let error = deployed.status("missing", now).await.unwrap_err();
+        assert!(matches!(error.downcast_ref::<RegistrationError>(), Some(RegistrationError::UnknownTask(name)) if name == "missing"));
+    })
+    .await;
+}
+
 #[test]
 fn it_rejects_empty_task_names_and_invalid_cron_expressions() {
     assert!(matches!(
