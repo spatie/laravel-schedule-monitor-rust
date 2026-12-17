@@ -406,7 +406,7 @@ async fn a_transient_sqlite_write_lock_preserves_events_without_rerunning_the_ta
         "sqlite://{}?mode=rwc",
         directory.path().join("monitor.sqlite").display()
     );
-    let mut connection = ConnectionConfig::new(url.clone()).initialize("PRAGMA busy_timeout = 100");
+    let mut connection = ConnectionConfig::new(url.clone()).initialize("PRAGMA busy_timeout = 500");
     connection.max_connections = 4;
     let calls = Arc::new(AtomicUsize::new(0));
     let monitor = monitor("contended", "* * * * *", 5);
@@ -442,24 +442,11 @@ async fn a_transient_sqlite_write_lock_preserves_events_without_rerunning_the_ta
         .statement()
         .await
         .unwrap();
-    let rolled_back = Arc::new(tokio::sync::Notify::new());
-    app.scope({
-        let rolled_back = Arc::clone(&rolled_back);
-        async move || {
-            laravel::db::listen(move |query| {
-                if query.sql == "ROLLBACK" {
-                    rolled_back.notify_one();
-                }
-            });
-        }
-    })
-    .await;
 
-    // Release the writer only after a real busy-timeout failure, not after a guessed delay.
+    // Outlast the first attempt's busy timeout, but not the third's. Laravel 0.4 fails a blocked
+    // transaction at `BEGIN IMMEDIATE`, so there is no rollback to listen for.
     let (result, ()) = tokio::join!(app.command("schedule:run"), async {
-        tokio::time::timeout(Duration::from_secs(10), rolled_back.notified())
-            .await
-            .expect("the blocked monitor transaction must roll back");
+        tokio::time::sleep(Duration::from_millis(1000)).await;
         writer.rollback().await.unwrap();
     });
     result.assert_successful();
