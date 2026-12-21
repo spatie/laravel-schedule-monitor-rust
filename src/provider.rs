@@ -9,7 +9,7 @@ use crate::{
 /// Register native listeners, injectable state, typed policy defaults and console commands.
 /// Does not migrate, synchronize, schedule work, contact Oh Dear or enable ping dispatch.
 pub fn service_provider(monitor: ScheduleMonitor) -> impl ServiceProvider {
-    Package::new("schedule-monitor")
+    Package::<ScheduleMonitor>::new("schedule-monitor")
         .config_defaults(Config::default())
         .command::<commands::Sync>()
         .command::<commands::List>()

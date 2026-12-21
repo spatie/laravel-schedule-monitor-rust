@@ -2,6 +2,13 @@
 
 All notable changes to `spatie-laravel-schedule-monitor` will be documented in this file.
 
+## 0.1.8 - 2026-12-21
+
+- Support Package Tools 0.1.10's typed providers and Laravel Rust 0.4. Package Tools 0.1.10 requires Laravel Rust 0.3, which is now the minimum supported framework version.
+- Add `status(name, timestamp)` to read a synchronized task's health while another task awaits sync. Bulk status reads and verification still require every task to be synchronized. Thanks to @datlechin for #19 and the reports in #18 and #20.
+- Refresh dependencies and test Laravel Rust 0.3, 0.4 and the latest release.
+- Release with the approved exception for the known Windows stack overflow in [laravel/rust-framework#1278](https://github.com/laravel/rust-framework/issues/1278). The fix in [#1311](https://github.com/laravel/rust-framework/pull/1311) has merged but is not yet released. Tests remain enabled with unchanged stack sizes.
+
 ## 0.1.7 - 2026-12-09
 
 - Support Laravel Rust 0.3's native database API while retaining Laravel Rust 0.1 compatibility.

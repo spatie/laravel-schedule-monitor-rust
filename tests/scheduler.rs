@@ -406,7 +406,7 @@ async fn a_transient_sqlite_write_lock_preserves_events_without_rerunning_the_ta
         "sqlite://{}?mode=rwc",
         directory.path().join("monitor.sqlite").display()
     );
-    let mut connection = ConnectionConfig::new(url.clone()).initialize("PRAGMA busy_timeout = 100");
+    let mut connection = ConnectionConfig::new(url.clone()).initialize("PRAGMA busy_timeout = 500");
     connection.max_connections = 4;
     let calls = Arc::new(AtomicUsize::new(0));
     let monitor = monitor("contended", "* * * * *", 5);
@@ -442,24 +442,11 @@ async fn a_transient_sqlite_write_lock_preserves_events_without_rerunning_the_ta
         .statement()
         .await
         .unwrap();
-    let rolled_back = Arc::new(tokio::sync::Notify::new());
-    app.scope({
-        let rolled_back = Arc::clone(&rolled_back);
-        async move || {
-            laravel::db::listen(move |query| {
-                if query.sql == "ROLLBACK" {
-                    rolled_back.notify_one();
-                }
-            });
-        }
-    })
-    .await;
 
-    // Release the writer only after a real busy-timeout failure, not after a guessed delay.
+    // Outlast the first attempt's busy timeout, but not the third's. Laravel 0.4 fails a blocked
+    // transaction at `BEGIN IMMEDIATE`, so there is no rollback to listen for.
     let (result, ()) = tokio::join!(app.command("schedule:run"), async {
-        tokio::time::timeout(Duration::from_secs(10), rolled_back.notified())
-            .await
-            .expect("the blocked monitor transaction must roll back");
+        tokio::time::sleep(Duration::from_millis(1000)).await;
         writer.rollback().await.unwrap();
     });
     result.assert_successful();
@@ -706,6 +693,93 @@ async fn absent_sync_fails_verification_instead_of_reporting_an_empty_healthy_sc
     app.command("schedule-monitor:verify")
         .await
         .assert_exit_code(1);
+}
+
+#[tokio::test]
+async fn a_task_awaiting_sync_leaves_the_health_of_synchronized_tasks_readable() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("monitor.sqlite");
+    let fails = Fails::default();
+    let app = application(&path, monitor("probe", "*/10 * * * *", 5), fails.clone());
+    initialize(&app, "2026-11-30T12:00:00Z").await;
+    fails.0.store(true, Ordering::SeqCst);
+    app.command("schedule:run").await.assert_exit_code(1);
+
+    // A deploy adds a task to the schedule, and schedule-monitor:sync hasn't run since.
+    let deployed = ScheduleMonitor::new([
+        MonitoredTask::new("probe", "*/10 * * * *")
+            .unwrap()
+            .grace_minutes(5),
+        MonitoredTask::new("invoices", "0 7 * * *").unwrap(),
+    ])
+    .unwrap();
+    app.scope(async || {
+        let now = laravel::now().timestamp();
+        let error = deployed.statuses(now).await.unwrap_err();
+        assert!(matches!(error.downcast_ref::<RegistrationError>(), Some(RegistrationError::NotSynchronized(name)) if name == "invoices"));
+        let probe = deployed.status("probe", now).await.unwrap().unwrap();
+        assert_eq!(probe.health, Health::Failed);
+        assert!(deployed.status("invoices", now).await.unwrap().is_none());
+        let error = deployed.status("missing", now).await.unwrap_err();
+        assert!(matches!(error.downcast_ref::<RegistrationError>(), Some(RegistrationError::UnknownTask(name)) if name == "missing"));
+    })
+    .await;
+
+    fails.0.store(false, Ordering::SeqCst);
+    app.command("schedule:run").await.assert_successful();
+    let reopened = application(&path, deployed.clone(), Fails::default());
+    at(&reopened, "2026-11-30T12:00:00Z");
+    reopened
+        .scope(async || {
+            let now = laravel::now().timestamp();
+            let probe = deployed.status("probe", now).await.unwrap().unwrap();
+            assert_eq!(probe.name, "probe");
+            assert_eq!(probe.health, Health::Healthy);
+            assert_eq!(probe.next_due_at, 1_796_040_600_000);
+            assert_eq!(probe.deadline_at, 1_796_040_900_000);
+            assert_eq!(
+                deployed
+                    .status("probe", "2026-11-30T12:15:00Z".parse().unwrap())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .health,
+                Health::Healthy
+            );
+            assert_eq!(
+                deployed
+                    .status("probe", "2026-11-30T12:15:00.001Z".parse().unwrap())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .health,
+                Health::Late
+            );
+        })
+        .await;
+    reopened
+        .command("schedule-monitor:verify")
+        .await
+        .assert_exit_code(1);
+    reopened
+        .command("schedule-monitor:sync")
+        .await
+        .assert_successful();
+    reopened
+        .command("schedule-monitor:verify")
+        .await
+        .assert_successful();
+    reopened
+        .scope(async || {
+            let invoices = deployed
+                .status("invoices", laravel::now().timestamp())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(invoices.name, "invoices");
+            assert_eq!(invoices.health, Health::Healthy);
+        })
+        .await;
 }
 
 #[test]
