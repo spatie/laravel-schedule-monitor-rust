@@ -187,6 +187,7 @@ impl ScheduleMonitor {
     ///
     /// A failure stays failed until a later success; a new start does not erase it. A missed
     /// deadline stays late until a success. Registration starts monitoring at that UTC minute.
+    /// Use [`Self::status`] to read synchronized tasks while another awaits sync.
     ///
     /// # Errors
     /// Returns a storage or schedule error, or [`RegistrationError::NotSynchronized`]
@@ -206,26 +207,34 @@ impl ScheduleMonitor {
             let Some(task) = self.tasks.get(&state.name) else {
                 continue;
             };
-            let baseline = state.last_finished_at.unwrap_or(state.registered_at - 1);
-            let due = task.next_due(baseline)?;
-            let deadline = due + i64::from(task.grace_minutes) * 60_000;
-            let health = if state.last_result.as_deref() == Some("failed") {
-                Health::Failed
-            } else if now.as_millisecond() > deadline {
-                Health::Late
-            } else if state.running {
-                Health::Running
-            } else {
-                Health::Healthy
-            };
-            statuses.push(TaskStatus {
-                name: state.name,
-                health,
-                next_due_at: due,
-                deadline_at: deadline,
-            });
+            statuses.push(status(task, state, now)?);
         }
         Ok(statuses)
+    }
+
+    /// Read one task's persisted health at an explicit instant, as [`Self::statuses`] does.
+    ///
+    /// Returns `None` until sync persists the definition. Unlike `statuses`, a definition
+    /// that is not synchronized yet does not hide the health of the others.
+    ///
+    /// # Errors
+    /// Returns [`RegistrationError::UnknownTask`] when the name is not registered, or a
+    /// storage or schedule error.
+    pub async fn status(
+        &self,
+        name: &str,
+        now: laravel::time::Timestamp,
+    ) -> laravel::Result<Option<TaskStatus>> {
+        let task = self
+            .tasks
+            .get(name)
+            .ok_or_else(|| RegistrationError::UnknownTask(name.to_owned()))?;
+        let state = self
+            .tasks()
+            .await?
+            .into_iter()
+            .find(|state| state.name == name);
+        state.map(|state| status(task, state, now)).transpose()
     }
 
     /// Delete logs strictly older than `retention_days`, retaining task health and pending pings.
@@ -252,4 +261,29 @@ impl ScheduleMonitor {
     pub async fn tasks(&self) -> laravel::Result<Vec<TaskState>> {
         self.store.tasks(self).await
     }
+}
+
+fn status(
+    task: &MonitoredTask,
+    state: TaskState,
+    now: laravel::time::Timestamp,
+) -> laravel::Result<TaskStatus> {
+    let baseline = state.last_finished_at.unwrap_or(state.registered_at - 1);
+    let due = task.next_due(baseline)?;
+    let deadline = due + i64::from(task.grace_minutes) * 60_000;
+    let health = if state.last_result.as_deref() == Some("failed") {
+        Health::Failed
+    } else if now.as_millisecond() > deadline {
+        Health::Late
+    } else if state.running {
+        Health::Running
+    } else {
+        Health::Healthy
+    };
+    Ok(TaskStatus {
+        name: state.name,
+        health,
+        next_due_at: due,
+        deadline_at: deadline,
+    })
 }
