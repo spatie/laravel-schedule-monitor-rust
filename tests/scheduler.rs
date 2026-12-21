@@ -711,12 +711,9 @@ async fn absent_sync_fails_verification_instead_of_reporting_an_empty_healthy_sc
 #[tokio::test]
 async fn a_task_awaiting_sync_leaves_the_health_of_synchronized_tasks_readable() {
     let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("monitor.sqlite");
     let fails = Fails::default();
-    let app = application(
-        &directory.path().join("monitor.sqlite"),
-        monitor("probe", "*/10 * * * *", 5),
-        fails.clone(),
-    );
+    let app = application(&path, monitor("probe", "*/10 * * * *", 5), fails.clone());
     initialize(&app, "2026-11-30T12:00:00Z").await;
     fails.0.store(true, Ordering::SeqCst);
     app.command("schedule:run").await.assert_exit_code(1);
@@ -740,6 +737,62 @@ async fn a_task_awaiting_sync_leaves_the_health_of_synchronized_tasks_readable()
         assert!(matches!(error.downcast_ref::<RegistrationError>(), Some(RegistrationError::UnknownTask(name)) if name == "missing"));
     })
     .await;
+
+    fails.0.store(false, Ordering::SeqCst);
+    app.command("schedule:run").await.assert_successful();
+    let reopened = application(&path, deployed.clone(), Fails::default());
+    at(&reopened, "2026-11-30T12:00:00Z");
+    reopened
+        .scope(async || {
+            let now = laravel::now().timestamp();
+            let probe = deployed.status("probe", now).await.unwrap().unwrap();
+            assert_eq!(probe.name, "probe");
+            assert_eq!(probe.health, Health::Healthy);
+            assert_eq!(probe.next_due_at, 1_796_040_600_000);
+            assert_eq!(probe.deadline_at, 1_796_040_900_000);
+            assert_eq!(
+                deployed
+                    .status("probe", "2026-11-30T12:15:00Z".parse().unwrap())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .health,
+                Health::Healthy
+            );
+            assert_eq!(
+                deployed
+                    .status("probe", "2026-11-30T12:15:00.001Z".parse().unwrap())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .health,
+                Health::Late
+            );
+        })
+        .await;
+    reopened
+        .command("schedule-monitor:verify")
+        .await
+        .assert_exit_code(1);
+    reopened
+        .command("schedule-monitor:sync")
+        .await
+        .assert_successful();
+    reopened
+        .command("schedule-monitor:verify")
+        .await
+        .assert_successful();
+    reopened
+        .scope(async || {
+            let invoices = deployed
+                .status("invoices", laravel::now().timestamp())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(invoices.name, "invoices");
+            assert_eq!(invoices.health, Health::Healthy);
+        })
+        .await;
 }
 
 #[test]
