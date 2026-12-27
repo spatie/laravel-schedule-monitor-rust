@@ -3360,7 +3360,7 @@ dependencies = [
 
 [[package]]
 name = "spatie-laravel-schedule-monitor"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "cronexpr",
  "laravel-rust",
